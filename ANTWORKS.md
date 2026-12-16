@@ -20,11 +20,14 @@
 - 继承上游 `package.json`：`engines.node = ^22.19.0 || >=24.0.0`、`engines.dsh = ^0.2.1-alpha.2`；本机实际跑在 **DSH 0.3.0-rc.2 + Node 24.21**。
 - 上游脚本：`pnpm build`（tsdown）、`pnpm typecheck`（tsc --noEmit）、`pnpm test`（vitest run）、`pnpm check`。
 - **本机已验**：改完后 `tsc --noEmit` exit 0；`bili-comments.spec.ts` 6/6；构建并安装副本成功；真实 B站评论 2 条 → Trigger → Eval → Decision（实测 19:18）。
-- **未在干净 clone 上验证**：本仓抽出后依赖需要 `pnpm install`（或 `npm install`）才能跑 test/build；我没有在干净目录重装+全量跑 vitest（作者的 node_modules 在私有位置，未入库）。请首次 clone 后先跑 `pnpm install && pnpm typecheck && pnpm test && pnpm build`。
+- **干净 clone 实测（2026-12-16 20:17，Windows / Node 24.21，`node_modules` 不入库）**：
+  - `npm install` 直接装会因上游 peer 依赖冲突失败；`pnpm install --frozen-lockfile` 在本机报 EPERM；**`npm install --legacy-peer-deps` 成功**（184 packages，11s）。
+  - `npx tsc --noEmit` → **exit 0**；`npx vitest run tests/bili-comments.spec.ts` → **6/6 PASS**。
+  - `npx vitest run` 全量：**1168 passed / 40 failed / 16 errors（10 个文件）**（66s）；失败集中在 `service-script / commands / bundle-patch / deployment / environment / store` 等 POSIX 假设（`spawn sleep`、路径/权限、`delivery.spec` 3 条旧身份识别等）。**这些失败未在本轮归因**——其中一些是上游测试在 Windows 上的环境问题，也可能含我们改过文件的期望差异，不能当全绿。发布前需要 Windows(或 CI Linux) 上把全量 vitest 弄绿。
 
 ## 在 DSH 里用
 
-1. 上游 `SETUP.md` / `docs/006-deployment.md` 的 profile 配置：独立 profile `~/.dsh/profiles/superagent/package.json` 依赖 `"dsh-superagent": "link:<本仓路径>"`，`bundles` 里加 `dsh-superagent`（外加 `@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-web-app`）。
+1. 上游 `SETUP.md` / `docs/006-deployment.md` 的 profile 配置：独立 profile `~/.dsh/profiles/superagent/package.json` 依赖 `"dsh-superagent": "link:<本仓路径>"`，`bundles` 里加 `dsh-superagent`（外加 `@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-web-app`）。首次装依赖先 `npm install --legacy-peer-deps`（或你在 Linux 上可试 pnpm）。
 2. 启动：`dsh --profile superagent --no-open`（本机端口 3082）。
 3. 启用 `bili-comments` 源：在 orchestrator 设置里给 `bili-comments` 设 `enabled:true` 与配置；或用它的 HTTP 设置 API（`PUT /orchestrator/api/settings/source:bili-comments`，需同源头 `x-orchestrator-request: 1`）。
 4. 观测：`GET /orchestrator/api/state`（health/runtime ready）、`/orchestrator/api/overview`、`/orchestrator/api/settings`。数据在 `$DSH_HOME/state/superagent/orchestrator.sqlite`（`DSH_HOME` 默认 `~/.dsh`）。
