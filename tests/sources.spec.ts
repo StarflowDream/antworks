@@ -1032,37 +1032,67 @@ describe('feishu event consumer', () => {
   let running: Promise<unknown> | undefined
   // The fake CLI is a real process, which starts slower while the whole suite runs.
   const until = { timeout: 10_000 }
-  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'feishu-consumer-')); controller = new AbortController() })
+  const savedEnv = { NODE_OPTIONS: process.env.NODE_OPTIONS, FAKE_LARK_MODE: process.env.FAKE_LARK_MODE, FAKE_LARK_DIR: process.env.FAKE_LARK_DIR }
+  /** Cross-platform fake CLI: Node itself is the executable; a preload script implements the `event consume` modes. */
+  const fakeCli = [
+    "const fs = require('node:fs')",
+    "const path = require('node:path')",
+    "const Module = require('node:module')",
+    "const load = Module._load",
+    "Module._load = function (request, parent, isMain) { return isMain ? {} : load.apply(this, arguments) }",
+    "const dir = process.env.FAKE_LARK_DIR",
+    "const mode = process.env.FAKE_LARK_MODE",
+    "if (dir && mode) {",
+    "  const command = path.basename(process.argv[1] ?? '')",
+    "  if (command !== 'event') { fs.writeSync(1, '{\"ok\":true,\"data\":{}}\\n'); process.exit(0) }",
+    "  const runsFile = path.join(dir, 'runs')",
+    "  let n = 0",
+    "  try { n = Number(fs.readFileSync(runsFile, 'utf8').trim()) || 0 } catch {}",
+    "  n += 1",
+    "  fs.writeFileSync(runsFile, String(n))",
+    "  fs.writeFileSync(path.join(dir, 'pid'), String(process.pid))",
+    "  const stay = () => { setTimeout(() => {}, 60_000) }",
+    "  const events = () => { fs.writeSync(1, fs.readFileSync(path.join(dir, 'events'), 'utf8')); fs.writeFileSync(path.join(dir, 'printed'), '') }",
+    "  if (mode === 'never') stay()",
+    "  else if (mode === 'warn') { fs.writeSync(2, '[event] ready\\nWARN the connection was reset\\n'); stay() }",
+    "  else if (mode === 'ready') { fs.writeSync(2, '[event] ready\\n'); stay() }",
+    "  else if (mode === 'flaky') { fs.writeSync(2, '[event] ready\\n'); if (n > 1) stay(); else process.exit(1) }",
+    "  else if (mode === 'events') { fs.writeSync(2, '[event] ready\\n'); events(); stay() }",
+    "  else if (mode === 'late') { fs.writeSync(2, '[event] ready\\n'); setTimeout(() => { events(); stay() }, 1000) }",
+    "  else process.exit(2)",
+    "}",
+  ].join('\n')
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'feishu-consumer-')); controller = new AbortController()
+    writeFileSync(join(dir, 'fake-lark.cjs'), fakeCli)
+  })
   afterEach(async () => {
     controller.abort()
     await running
     vi.useRealTimers()
+    for (const [name, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
     rmSync(dir, { recursive: true, force: true })
   })
   /**
    * A bot CLI whose `event consume` behaves as `mode` says: `never` gets ready, `warn` warns once ready, `ready` stays up,
    * and `flaky` exits after its first ready. It records each run and the PID of the latest.
    */
-  function cli(mode: 'never' | 'warn' | 'ready' | 'flaky' | 'events' | 'late'): string {
-    const path = join(dir, 'lark-bot')
-    writeFileSync(path, `#!/bin/sh
-  [ "$1" = event ] || { echo '{"ok":true,"data":{}}'; exit 0; }
-  n=$(cat '${dir}/runs' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '${dir}/runs'; echo $$ > '${dir}/pid'
-  case ${mode} in
-    never) exec sleep 60 ;;
-    warn) echo '[event] ready' >&2; echo 'WARN the connection was reset' >&2; exec sleep 60 ;;
-    ready) echo '[event] ready' >&2; exec sleep 60 ;;
-    flaky) echo '[event] ready' >&2; [ "$n" -gt 1 ] && exec sleep 60; exit 1 ;;
-    events) echo '[event] ready' >&2; cat '${dir}/events'; touch '${dir}/printed'; exec sleep 60 ;;
-    late) echo '[event] ready' >&2; sleep 1; cat '${dir}/events'; touch '${dir}/printed'; exec sleep 60 ;;
-  esac
-  `, { mode: 0o755 })
-    return path
+  function cli(mode: 'never' | 'warn' | 'ready' | 'flaky' | 'events' | 'late'): { cli: string; env: Record<string, string> } {
+    // runFeishu's event consumer spawns bot.cli with process.env directly, while other lark calls go through Commands.
+    const env = {
+      NODE_OPTIONS: `--require=${join(dir, 'fake-lark.cjs').replaceAll('\\', '/')}`,
+      FAKE_LARK_MODE: mode, FAKE_LARK_DIR: dir,
+    }
+    Object.assign(process.env, env)
+    return { cli: process.execPath, env }
   }
   const runs = () => existsSync(join(dir, 'runs')) ? Number(readFileSync(join(dir, 'runs'), 'utf8')) : 0
   const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
   /** The Feishu Source's context, on a fresh Store whose Feishu Source is on, with `cli` as the bot CLI. */
-  function consumerSource(path: string, config: Record<string, unknown> = { chats: [] }) {
+  function consumerSource(target: { cli: string; env: Record<string, string> }, config: Record<string, unknown> = { chats: [] }) {
     const store = new Store(join(dir, 'db.sqlite'))
     store.saveSettings(SettingsSchema.parse({ sources: { feishu: { enabled: true, config } } }))
     const board = new HealthBoard()
@@ -1073,9 +1103,9 @@ describe('feishu event consumer', () => {
     const outbox = { send: () => {}, status: () => undefined, withdraw: () => {} }
     const policy = () => settingsPolicy(store.settings(), sources)
     const engine = new Engine({ repo: store, scope: sources, policy, assessor, executor, outbox })
-    const deployment = testDeployment({ feishu: { ...testDeployment().feishu!, cli: path } })
+    const deployment = testDeployment({ feishu: { ...testDeployment().feishu!, cli: target.cli } })
     const health = board.all
-    const commands = new Commands(() => deployment, {}, controller.signal)
+    const commands = new Commands(() => deployment, target.env, controller.signal)
     const deps: SourceContextDeps = { store, engine, outbox: { send: () => {} }, commands, sources, deployment, ready: Promise.resolve(), configured: () => true,
       receive: (trigger: Trigger) => engine.receive(trigger) }
     const turnOff = () => store.saveSettings(SettingsSchema.parse({ sources: { feishu: { enabled: false, config: { chats: [] } } } }))

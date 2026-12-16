@@ -24,6 +24,7 @@
   - `npm install` 直接装会因上游 peer 依赖冲突失败；`pnpm install --frozen-lockfile` 在本机报 EPERM；**`npm install --legacy-peer-deps` 成功**（184 packages，11s）。
   - `npx tsc --noEmit` → **exit 0**；`npx vitest run tests/bili-comments.spec.ts` → **6/6 PASS**。
   - `npx vitest run` 全量：**1168 passed / 40 failed / 16 errors（10 个文件）**（66s）；失败集中在 `service-script / commands / bundle-patch / deployment / environment / store` 等 POSIX 假设（`spawn sleep`、路径/权限、`delivery.spec` 3 条旧身份识别等）。**这些失败未在本轮归因**——其中一些是上游测试在 Windows 上的环境问题，也可能含我们改过文件的期望差异，不能当全绿。发布前需要 Windows(或 CI Linux) 上把全量 vitest 弄绿。
+  - （上面是 20:17 的初始基线记录；归因与修复见下面「全量测试归因（2026-12-16 21:15）」。）
 
 ## 在 DSH 里用
 
@@ -46,3 +47,37 @@
 - worker 权限未做最小化（沿用 superagent 的可写工作区设置）。
 - 上游 `lib/` 是构建产物不入库；DSH 装载需要先 build（或用 `tsdown` 产出的发布布局）。
 - `ops/` 是作者机器流程的抽离，未在干净环境实测。
+
+## 全量测试归因与 Windows 修复记录（2026-12-16 21:15，Windows / Node 24.21）
+
+复跑命令：`npm install --legacy-peer-deps`、`npx vitest run --reporter=default --reporter=json --outputFile.json=.artifacts/vitest-round2.json`、`npx tsc --noEmit`。
+本地证据（`.artifacts/` 不入库）：`.artifacts/vitest-baseline.json` / `vitest-round2.json`、对应 `.log` 与 `.artifacts/tsc-round2.log`。
+
+| 口径 | 测试文件 | Tests | pass | fail | errors | skipped |
+| --- | --- | --- | --- | --- | --- | --- |
+| 初始基线（20:55） | 63（53 passed / 10 failed） | 1208 | 1168 | 40 | 16（`spawn sleep ENOENT`，全来自 service-script） | 0 |
+| 修复后（21:15） | 63（62 passed / 1 skipped） | 1221 | **1203** | **0** | **0** | **18** |
+
+`npx tsc --noEmit`：**exit 0**。基线里 `tests/environment.spec.ts` 整个文件在 import 阶段就失败（缺 `@deepseek-ai/dsh-http-proxy`），其 13 条测试未计入 1208；补依赖后终态为 10 pass + 3 skipped。因此终态总数 1221 = 1208 + 13，不是删了测试。
+
+### 按根因分类
+
+| 根因 | 基线失败 | 文件 | 处理与结果 |
+| --- | --- | --- | --- |
+| 可选/必需 peer 依赖未在根 `package.json` 声明。`npm install --legacy-peer-deps` 不装 peer，pnpm 会自动装 | bundle-patch 2 条（缺 `cordis-plugin-include`）；environment 整文件（缺 `dsh-http-proxy`） | `package.json`、`tests/bundle-patch.spec.ts` | devDependencies 加 `@deepseek-ai/cordis-plugin-include@1.0.10-alpha.1`、`@deepseek-ai/dsh-http-proxy@0.2.1-alpha.2`（`npm install --legacy-peer-deps` 成功，+3 packages）。bundle-patch 补上本地 `cordis.patch.yml` 新增的 `dsh-superagent-local`、`dsh-superagent-bili-comments` 两行期望；2/2 pass |
+| 本地误改 legacy 用例，不是生产 bug | delivery 3 条 | `tests/delivery.spec.ts:59` | 相对上游 `092f026` 该行被改成不存在的 `source.kind='plugin:dsh-superagent'`；生产 `src/app/delivery.ts` 按上游 legacy `{kind:'plugin', plugin:'dsh-superagent'}` 识别。恢复上游用例，15/15 pass |
+| 测试直接 spawn POSIX 命令（`env` / `sh` / `echo` / `sleep`） | commands 4 条 | `tests/commands.spec.ts` | 改用 `process.execPath -e ...` 跑真实子进程，保留环境覆盖/undefined 删除、退出码、不泄漏参数、Abort 中断与超时语义；Windows 无 POSIX 信号，`SIGKILL` 文案用 Node 信号错误形状检查。19/19 pass |
+| Windows 跨盘 `path.join` 把绝对路径当相对路径拼 | prompts 1 条 | `src/infra/paths.ts` | 生产 `packagePath` 由 `join` 改为 `resolve`，后段绝对路径在任意盘符/平台都生效（prompt/skill 文件读取）；prompts 18/18 pass |
+| 测试把 POSIX `/` 与 Windows `\` 混比，且 docs/007 表未列本地新增文件 | docs 3 条 | `tests/docs.spec.ts`、`docs/007-architecture.md` | `files()` / `listed()` 统一为 `/`，`basename()` 解析链接；补 `master-session.ts`、`watchdog.ts`、`bili-comments.ts` 及对应 3 个 spec 的模块/测试表行，更新插件数量描述。6/6 pass |
+| 测试的 POSIX 假设：symlink 需管理员、PATH 用 `:`、`git --show-origin` 路径引号、`sh -c`、执行 `#!/bin/sh` 假 CLI | deployment 5 条（symlink EPERM 在 beforeEach 拦住全部）；environment 8 条 | `tests/deployment.spec.ts`、`tests/environment.spec.ts` | deployment：目录符号链接改 Windows junction，PATH 用 `path.delimiter`，Windows 上假 CLI 以 Git for Windows 的 `bash.exe` 执行（默认安装路径探测）；5/5 pass。environment：git 输出加 `-z` 避免平台引号；`sh -c` 改 `process.execPath`；symlink 测试改 junction，非普通文件拒绝用例在 Windows 用目录（文件符号链接需 SeCreateSymbolicLinkPrivilege）；3 条 shim 执行测试在 win32 显式 skip（见下） |
+| POSIX-only 服务管理套件 | service-script 15 条 + 16 uncaught errors | `tests/service-script.spec.ts` | `scripts/dsh-superagent` 是 Python 脚本，`import fcntl` 并使用 `tmux`、`ps`、`sleep`；本机 `python3` 只是 Microsoft Store 占位符（`9009`），无 tmux/ps。整个套件用 `describe.skip` 限 win32（非 win32 原样运行）。15 skipped；16 个 `spawn sleep` 异常消失 |
+| 假 CLI 用 `/bin/sh` 脚本（`$$`/`sleep`/`touch`/`%` 等），Windows execFile 不能执行 shebang | sources 6 条 | `tests/sources.spec.ts` | 把 feishu event consumer 夹具改成跨平台 Node 预加载假 CLI（`process.execPath` + `NODE_OPTIONS=--require=.../fake-lark.cjs`，模拟 ready/warn/never/flaky/events/late 与 runs/pid 文件）；`runFeishu` 的 consumer spawn 读 `process.env`，测试临时注入并在 afterEach 还原。6 条失败 + 原 1 条共 7/7 pass |
+| Windows 无 POSIX mode bits | store 1 条 | `tests/store.spec.ts` | win32 上 `chmodSync` 不改 `stat.mode`（读回 0o666）；win32 仅断言目录存在且为目录、db 存在且为文件，非 win32 仍断言 `0o700/0o600`。1 条 pass；ACL 加固属未修限制（见下） |
+
+### 跳过项与未修限制（明确边界，不当作通过）
+
+- `tests/service-script.spec.ts` **15 skipped**（win32）：证据 `scripts/dsh-superagent` 头部 `#!/usr/bin/env python3`，`import fcntl`、调用 `tmux`/`ps`；本机 `python3 --version` 返回 “Python was not found… Store” 占位符，`where tmux/ps` 无。Windows 未移植该服务脚本；要在 Windows 上运行需另写原生服务管理实现，本轮未做。
+- `tests/environment.spec.ts` **3 skipped**（win32）：3 条 `worker shims` 执行测试（run wrapper / fail unavailable/blocked / keep gh+lark-cli）。证据 `src/infra/environment.ts:89-101` 生成的是 `#!/bin/sh` 脚本并以 shell `exec` 执行，Windows `execFile`/PATH 无法执行无扩展名 shebang 脚本。文件落盘、foreign/legacy 标记拒绝、git 配置隔离、PATH 去目录等其余环境用例已通过；**Windows 原生 shim 未实现**。
+- `src/app/store.ts` 的 `chmodSync` 在 Windows 不设置 POSIX 权限位，也不收紧 NTFS ACL（继承父目录 ACL）。测试在 win32 只验证类型/存在性，不等于“owner alone”已被代码强制；若要 Windows owner-only 安全属性需另做 ACL 加固。
+- deployment 的 Windows 假 CLI 依赖 Git for Windows 自带的 `usr/bin/bash.exe`（或 `bin/bash.exe`）；若 CI 的 Windows 没装 Git Bash，那 3 条 setup 测试不能执行假 CLI，需要改夹具或平台判定。
+- 基线里需要外部网络/账号/管理员权限的用例：本轮全量中没有把联网/账号/管理员权限用例记为通过；管理员权限缺失只影响需要创建文件符号链接的用例，已用 junction/目录替代或在 win32 跳过并记录。`npm install --legacy-peer-deps` 需要可访问 npm registry（本机成功）。

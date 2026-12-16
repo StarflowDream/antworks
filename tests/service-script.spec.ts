@@ -6,8 +6,12 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
+// scripts/dsh-superagent is a POSIX-only service manager (Python `fcntl`, `ps`, `tmux`):
+// this host has no python3/tmux/ps, so the suite is skipped as a platform-specific suite on Windows.
+const posix = process.platform === 'win32' ? describe.skip : describe
+posix('POSIX service script', () => {
 let root: string
 let server: Server | undefined
 let sleepers: ChildProcess[] = []
@@ -232,3 +236,4 @@ it('does not signal a process that took the recorded service PID, and keeps a st
   expect(await run('stop', '--stop-timeout', '1')).toMatchObject({ code: 1, stderr: expect.stringContaining('Graceful stop timed out') })
   expect(existsSync(join(control('superagent'), 'manually-stopped'))).toBe(true)
 }, 20_000)
+})
