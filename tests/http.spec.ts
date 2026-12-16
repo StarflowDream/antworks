@@ -96,3 +96,22 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
 })
+
+it('exposes the dispatcher and front window ids separately, keeping masterId as a compatibility alias', async () => {
+  const base = {
+    store: { settings: () => SettingsSchema.parse({}), tickets: { open: () => [] } },
+    executor: { activeCount: () => 0 },
+    health: {},
+    machine: { stateDir: '/srv/state', promptMaxChars: { get: () => 100000 }, admissionContextMaxPages: { get: () => 10 },
+      admissionContextTimeoutMs: { get: () => 15000 } },
+    configured: () => false,
+  }
+  const ok = serve({ ...base, orchestratorSessionId: 'orchestrator-generated', frontSessionId: 'session-front' })
+  expect((await ok('GET', 'state')).body).toMatchObject({ orchestratorSessionId: 'orchestrator-generated',
+    masterId: 'orchestrator-generated', frontSessionId: 'session-front', frontBackWarning: null })
+  // A dispatcher id that collided with the front window is refused and the visible warning travels with the state.
+  const refused = serve({ ...base, orchestratorSessionId: 'orchestrator-generated', frontSessionId: 'session-front',
+    frontBackWarning: 'Ignoring dispatcher session id session-front' })
+  expect((await refused('GET', 'state')).body).toMatchObject({ orchestratorSessionId: 'orchestrator-generated',
+    frontSessionId: 'session-front', frontBackWarning: expect.stringContaining('session-front') })
+})

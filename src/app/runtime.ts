@@ -74,8 +74,15 @@ export class Runtime extends Service implements SourceHost {
   readonly ready: Promise<void>
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
-  readonly masterId: string
-  /** true: the main Session was explicitly chosen (config/env), so adopting an existing window must not overwrite its model/title/permission. */
+  /** 后台调度窗口（orchestrator）id，旧称 main Session / masterId。它不是主人的对话窗口。 */
+  readonly orchestratorSessionId: string
+  /** @deprecated 兼容别名，等同 orchestratorSessionId（调度窗口，不是对话窗口）；新代码请用 orchestratorSessionId。 */
+  get masterId(): string { return this.orchestratorSessionId }
+  /** 唯一面向主人的对话窗口 id（默认空）；只做标记与展示，绝不被 adopt 为调度窗口或 ROUTER_PRESET。 */
+  readonly frontSessionId: string
+  /** 调度窗口 id 误撞 frontSessionId 时，被拒绝并退回自动生成的可见警告。 */
+  readonly frontBackWarning: string | undefined
+  /** true: the dispatcher window was explicitly chosen (config/env), so adopting an existing window must not overwrite its model/title/permission. */
   readonly adoptMaster: boolean
   private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
@@ -105,15 +112,24 @@ export class Runtime extends Service implements SourceHost {
       const feishu = () => setup.configured() && !!setup.deployment.feishu
       const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
       const fallback = `orchestrator-${key(machine.stateDir)}`
+      const clean = (value: string | undefined): string => (value ?? '').trim()
+      // frontSessionId：显式配置 > 持久化 > ''；仅记录与展示，绝不参与调度窗口选择。
+      const frontSessionId = this.frontSessionId = clean(machine.frontSessionId) || clean(store.get(KV.runtime.frontSessionId))
+      store.set(KV.runtime.frontSessionId, frontSessionId)
       const choice = pickMasterSessionId({
         fallback,
-        configured: machine.masterSessionId,
+        configured: machine.orchestratorSessionId ?? machine.masterSessionId,
         env: process.env.DSH_SUPERAGENT_MASTER_SESSION_ID,
         stored: store.get(KV.runtime.masterId),
+        frontSessionId,
       })
-      const masterId = this.masterId = choice.id
+      const orchestratorSessionId = this.orchestratorSessionId = choice.id
       this.adoptMaster = choice.adoptExisting
-      store.set(KV.runtime.masterId, masterId)
+      if (choice.rejectedFrontId) {
+        this.frontBackWarning = `Ignoring dispatcher session id ${choice.rejectedFrontId}: it is frontSessionId, the human-facing conversation window. Keeping the generated dispatcher ${choice.id}.`
+        ctx.logger.warn('dsh-superagent: %s', this.frontBackWarning)
+      }
+      store.set(KV.runtime.masterId, orchestratorSessionId)
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
       const effects = this.effects = new Effects(store, board)
@@ -126,10 +142,10 @@ export class Runtime extends Service implements SourceHost {
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
-      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
+      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, orchestratorSessionId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
-      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
+      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), orchestratorSessionId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
@@ -141,7 +157,7 @@ export class Runtime extends Service implements SourceHost {
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
-        deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+        deliver: (id, text) => sessions.prompt(orchestratorSessionId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
@@ -218,7 +234,7 @@ export class Runtime extends Service implements SourceHost {
     }
     this.sessions.install()
     this.executor.install()
-    await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator', { preserveExisting: this.adoptMaster })
+    await this.sessions.ensure(this.orchestratorSessionId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator', { preserveExisting: this.adoptMaster })
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
@@ -229,8 +245,9 @@ export class Runtime extends Service implements SourceHost {
   }
   private httpHost(): HttpHost {
     const runtime = this
-    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
+    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, orchestratorSessionId, frontSessionId, ready, sourceLinks, setup, passes } = this
+    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, orchestratorSessionId, masterId: orchestratorSessionId,
+      frontSessionId, ...(this.frontBackWarning ? { frontBackWarning: this.frontBackWarning } : {}), ready, sourceLinks,
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
@@ -242,7 +259,7 @@ export class Runtime extends Service implements SourceHost {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
-      const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
+      const ids = [this.orchestratorSessionId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])

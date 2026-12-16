@@ -9,8 +9,8 @@ describe('pickMasterSessionId', () => {
   })
 
   it('uses a configured existing window id and marks it adopted', () => {
-    expect(pickMasterSessionId({ fallback, configured: 'session-8f812ad8-8135-468f-9467-2b5efba99f51' }))
-      .toEqual({ id: 'session-8f812ad8-8135-468f-9467-2b5efba99f51', adoptExisting: true })
+    expect(pickMasterSessionId({ fallback, configured: 'session-existing-window' }))
+      .toEqual({ id: 'session-existing-window', adoptExisting: true })
   })
 
   it('lets config win over env and stored; env wins over stored', () => {
@@ -32,5 +32,20 @@ describe('pickMasterSessionId', () => {
   it('does not treat the generated fallback itself as an adopted existing window', () => {
     expect(pickMasterSessionId({ fallback, stored: fallback })).toEqual({ id: fallback, adoptExisting: false })
     expect(pickMasterSessionId({ fallback, configured: fallback })).toEqual({ id: fallback, adoptExisting: false })
+  })
+
+  it('never selects the front conversation window as the orchestrator, whichever source names it', () => {
+    const front = 'session-front'
+    expect(pickMasterSessionId({ fallback, configured: front, frontSessionId: front }))
+      .toEqual({ id: fallback, adoptExisting: false, rejectedFrontId: front })
+    expect(pickMasterSessionId({ fallback, env: front, frontSessionId: front }))
+      .toEqual({ id: fallback, adoptExisting: false, rejectedFrontId: front })
+    expect(pickMasterSessionId({ fallback, stored: front, frontSessionId: front }))
+      .toEqual({ id: fallback, adoptExisting: false, rejectedFrontId: front })
+    // Marking a front window without choosing a dispatcher keeps the generated dispatcher.
+    expect(pickMasterSessionId({ fallback, frontSessionId: front })).toEqual({ id: fallback, adoptExisting: false })
+    // A valid dispatcher is still adopted even when another source tries the front window.
+    expect(pickMasterSessionId({ fallback, configured: 'session-orchestrator', env: front, stored: front, frontSessionId: front }))
+      .toEqual({ id: 'session-orchestrator', adoptExisting: true })
   })
 })

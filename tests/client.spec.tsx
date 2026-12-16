@@ -40,10 +40,11 @@ const openMaster = async (container: HTMLElement) => {
   await act(async () => { button.click() })
   for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 }
-const serve = () => vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+const serve = (warning: string | null = null) => vi.stubGlobal('fetch', vi.fn(async (url: string) => {
   const path = new URL(url, 'http://127.0.0.1').pathname.replace('/orchestrator/api/', '')
   if (path === 'overview') return Response.json({ problems: [], person: [], executor: { running: 0, queued: 0, maxWorkers: 3, idle: 0 }, flow: { triggers: 0, filtered: 0, judged: 0, accepted: 0, evaluating: 0 }, policyVersion: 'v' })
-  if (path === 'state') return Response.json({ masterId: 'master', settings: SettingsSchema.parse({}), revisions: { policy: 0, eval: 0, executor: 0 }, sources: [], policy_version: 'v', health: {}, outgoing: [], load: { running: 0, queued: 0 },
+  if (path === 'state') return Response.json({ orchestratorSessionId: 'master', masterId: 'master', frontSessionId: 'session-front',
+    frontBackWarning: warning, settings: SettingsSchema.parse({}), revisions: { policy: 0, eval: 0, executor: 0 }, sources: [], policy_version: 'v', health: {}, outgoing: [], load: { running: 0, queued: 0 },
     setup: { machine: { stateDir: '/srv/state', worktreeRoot: '/srv/state/worktrees', blockedCommands: [], promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }, problem: null, feishuProblem: null, accounts: null } })
   return Response.json({ error: 'unavailable' }, { status: 503 })
 }))
@@ -59,10 +60,13 @@ it('registers a localized main panel, sidebar entry and Plugin Manager row page,
   expect(nav.options.label?.()).toBe('Superagent')
 })
 
-it('opens a listed Session through the workspace from the main panel', async () => {
+it('labels the dispatcher button 调度窗口 and opens the orchestrator window, not the front conversation window', async () => {
   serve()
   const { ctx, main } = fixture(['master'])
   const view = await render(main, { t })
+  expect(zh.openMaster).toBe('打开调度窗口')
+  const button = [...view.container.querySelectorAll('button')].find(item => item.textContent === zh.openMaster)!
+  expect(button.getAttribute('title')).toBe(zh.openMasterHint)
   await openMaster(view.container)
   expect(ctx.uiWorkspace.openSession).toHaveBeenCalledExactlyOnceWith('master')
   view.dispose()
@@ -75,6 +79,14 @@ it('reports a Session missing from the catalog in the interface language', async
   await openMaster(view.container)
   expect(ctx.uiWorkspace.openSession).not.toHaveBeenCalled()
   expect(document.body.textContent).toContain(zh.sessionNotListed)
+  view.dispose()
+})
+
+it('shows the state warning when a dispatcher id collided with the front conversation window', async () => {
+  serve('Ignoring dispatcher session id session-front: it is frontSessionId, the human-facing conversation window.')
+  const { main } = fixture(['master'])
+  const view = await render(main, { t })
+  expect(view.container.textContent).toContain('Ignoring dispatcher session id session-front')
   view.dispose()
 })
 

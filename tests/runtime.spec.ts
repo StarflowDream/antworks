@@ -102,9 +102,9 @@ function seed(store: Store, accounts: Accounts = {}): void {
   store.saveSettings(SettingsSchema.parse({ ...settings, sources: { ...others, github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT(), ...accounts.github } }, ...feishu ? { feishu: { enabled: true, config: feishu } } : {} } }))
 }
 let restarts: ReturnType<typeof vi.fn<() => void>>
-async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}): Promise<Runtime> {
+async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}, prepare?: (store: Store) => void): Promise<Runtime> {
   await runtime.stop()
-  const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store, accounts); store.close()
+  const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store, accounts); prepare?.(store); store.close()
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts)
@@ -1798,13 +1798,15 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
 })
 
-it('adopts a designated existing window as dispatcher without renaming it', async () => {
+it('adopts a designated existing window as dispatcher via orchestratorSessionId without renaming it', async () => {
   const existing = 'session-existing-window'
   const createSession = controller.create as unknown as (arg: { sessionId: string; agentPreset: string }) => Promise<unknown>
   await createSession({ sessionId: existing, agentPreset: 'standard' })
   controller.rename.mockClear()
-  await restart({ masterSessionId: existing })
+  await restart({ orchestratorSessionId: existing })
   await runtime.ready
+  expect(runtime.orchestratorSessionId).toBe(existing)
+  // masterId is only a compatibility alias for the dispatcher window.
   expect(runtime.masterId).toBe(existing)
   // Existing window keeps the preset it was created with; it is only decorated with the router tools/prompt.
   const adoptedAgent = agents.get(existing) as unknown as { session: { header: { agentPreset?: string } } } | undefined
@@ -1815,4 +1817,81 @@ it('adopts a designated existing window as dispatcher without renaming it', asyn
   // Adoption must not rename the user's window into the orchestrator title.
   expect(controller.rename).not.toHaveBeenCalledWith({ sessionId: existing, title: 'dsh-superagent orchestrator' })
   expect(runtime.adoptMaster).toBe(true)
+  expect(await api('GET', 'state')).toMatchObject({ body: { orchestratorSessionId: existing, masterId: existing,
+    frontSessionId: '', frontBackWarning: null } })
+})
+
+it('keeps accepting the deprecated masterSessionId configuration as an alias of orchestratorSessionId', async () => {
+  const existing = 'session-legacy-dispatcher'
+  const createSession = controller.create as unknown as (arg: { sessionId: string; agentPreset: string }) => Promise<unknown>
+  await createSession({ sessionId: existing, agentPreset: 'standard' })
+  controller.rename.mockClear()
+  await restart({ masterSessionId: existing })
+  await runtime.ready
+  expect(runtime.orchestratorSessionId).toBe(existing)
+  expect(runtime.masterId).toBe(existing)
+  expect(runtime.adoptMaster).toBe(true)
+  expect(restricts.get(existing)).toHaveLength(1)
+  expect(await api('GET', 'state')).toMatchObject({ body: { orchestratorSessionId: existing, masterId: existing } })
+})
+
+it('keeps the front conversation window separate: it is persisted, exposed, never the orchestrator and never given the router preset', async () => {
+  const front = 'session-front-window'
+  const createSession = controller.create as unknown as (arg: { sessionId: string; agentPreset: string }) => Promise<unknown>
+  await createSession({ sessionId: front, agentPreset: 'standard' })
+  controller.rename.mockClear()
+  const presets = { select: vi.fn(async (_agent: { id: string }, preset: string) => preset) }
+  services.agentPresets = presets
+  await restart({ frontSessionId: front })
+  await runtime.ready
+  // The dispatcher keeps its own generated id; the front id is only a mark of the human chat window.
+  expect(runtime.orchestratorSessionId).toMatch(/^orchestrator-/)
+  expect(runtime.orchestratorSessionId).not.toBe(front)
+  expect(runtime.frontSessionId).toBe(front)
+  expect(runtime.adoptMaster).toBe(false)
+  // The front window is not decorated as orchestrator or worker: no router tools, prompt section, or rename.
+  expect(restricts.has(front)).toBe(false)
+  expect(sections.has(front)).toBe(false)
+  expect(guards.has(front)).toBe(false)
+  expect(controller.rename).not.toHaveBeenCalledWith({ sessionId: front, title: 'dsh-superagent orchestrator' })
+  // DSH's preset selection for the front window is never redirected to the router preset.
+  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent-preset/selected', front, 'standard')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(presets.select).not.toHaveBeenCalled()
+  expect(await api('GET', 'state')).toMatchObject({ body: { orchestratorSessionId: runtime.orchestratorSessionId,
+    masterId: runtime.orchestratorSessionId, frontSessionId: front, frontBackWarning: null } })
+  // Persisted in KV: a restart with no front in config keeps the recorded front window and its generated dispatcher.
+  await restart()
+  await runtime.ready
+  expect(runtime.frontSessionId).toBe(front)
+  expect(runtime.orchestratorSessionId).not.toBe(front)
+  expect(runtime.orchestratorSessionId).toMatch(/^orchestrator-/)
+})
+
+it('refuses to adopt the front window as dispatcher when the environment or stored state names it, falling back with a visible warning', async () => {
+  const front = 'session-front-window'
+  const createSession = controller.create as unknown as (arg: { sessionId: string; agentPreset: string }) => Promise<unknown>
+  await createSession({ sessionId: front, agentPreset: 'standard' })
+  process.env.DSH_SUPERAGENT_MASTER_SESSION_ID = front
+  try {
+    await restart({ frontSessionId: front })
+    await runtime.ready
+  } finally {
+    delete process.env.DSH_SUPERAGENT_MASTER_SESSION_ID
+  }
+  expect(runtime.orchestratorSessionId).toMatch(/^orchestrator-/)
+  expect(runtime.orchestratorSessionId).not.toBe(front)
+  expect(runtime.adoptMaster).toBe(false)
+  expect(runtime.frontBackWarning).toContain(front)
+  expect(restricts.has(front)).toBe(false)
+  expect(await api('GET', 'state')).toMatchObject({ body: { orchestratorSessionId: runtime.orchestratorSessionId,
+    frontSessionId: front, frontBackWarning: expect.stringContaining(front) } })
+  // A stored dispatcher id equal to the front window is refused the same way.
+  await restart({ frontSessionId: front }, {}, store => { store.set(KV.runtime.masterId, front) })
+  await runtime.ready
+  expect(runtime.orchestratorSessionId).toMatch(/^orchestrator-/)
+  expect(runtime.orchestratorSessionId).not.toBe(front)
+  expect(runtime.adoptMaster).toBe(false)
+  expect(runtime.frontBackWarning).toContain(front)
+  expect(restricts.has(front)).toBe(false)
 })

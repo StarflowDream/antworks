@@ -72,6 +72,36 @@ describe('configuration schema', () => {
     const raw = minimal({ repository: 'acme/widgets', repositoryPath: '/srv/widgets', blockedCommands: [], author: { name: 'Alice' }, extra: 1 })
     expect(() => machineOf(Config(raw))).toThrow('keys it does not use: repository (now on the GitHub Source), repositoryPath (now in the prepare command of the Execution settings), blockedCommands (now in the Execution settings), author (now prompt text), extra;')
   })
+  it('reads orchestratorSessionId and frontSessionId separately, with masterSessionId as a deprecated alias', () => {
+    const stateDir = join(dir, 'state')
+    const bare = machineOf(Config(minimal()))
+    expect(bare).toMatchObject({ stateDir })
+    expect(bare).not.toHaveProperty('orchestratorSessionId')
+    expect(bare).not.toHaveProperty('masterSessionId')
+    expect(bare).not.toHaveProperty('frontSessionId')
+    const canonical = machineOf(Config(minimal({ orchestratorSessionId: 'session-orchestrator', frontSessionId: 'session-front' })))
+    expect(canonical).toMatchObject({ orchestratorSessionId: 'session-orchestrator', frontSessionId: 'session-front' })
+    expect(canonical).not.toHaveProperty('masterSessionId')
+    // The old key still selects the dispatcher and is normalized to the canonical field; front stays independent.
+    const legacy = machineOf(Config(minimal({ masterSessionId: 'session-legacy' })))
+    expect(legacy).toMatchObject({ orchestratorSessionId: 'session-legacy', masterSessionId: 'session-legacy' })
+    expect(legacy).not.toHaveProperty('frontSessionId')
+    // Both names with the same id are accepted.
+    expect(machineOf(Config(minimal({ orchestratorSessionId: 'session-same', masterSessionId: 'session-same' }))))
+      .toMatchObject({ orchestratorSessionId: 'session-same' })
+    expect(() => Config(minimal({ frontSessionId: 'bad id' }))).toThrow()
+  })
+  it('rejects a dispatcher id that points at the front conversation window, and conflicting aliases', () => {
+    const front = 'session-front'
+    // Old config pointing masterSessionId at the front window is refused visibly instead of adopting it.
+    expect(() => machineOf(Config(minimal({ frontSessionId: front, masterSessionId: front }))))
+      .toThrow(/frontSessionId \(session-front\) is the human-facing conversation window/)
+    expect(() => machineOf(Config(minimal({ frontSessionId: front, orchestratorSessionId: front })))).toThrow(/frontSessionId/)
+    expect(() => machineOf(Config(minimal({ orchestratorSessionId: 'session-a', masterSessionId: 'session-b' })))).toThrow(/different ids/)
+    // A separate dispatcher next to the front window is the supported configuration.
+    expect(machineOf(Config(minimal({ orchestratorSessionId: 'session-orchestrator', frontSessionId: front }))))
+      .toMatchObject({ orchestratorSessionId: 'session-orchestrator', frontSessionId: front })
+  })
 })
 
 describe('setup', () => {

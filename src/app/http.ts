@@ -40,7 +40,14 @@ export interface HttpHost {
   readonly executor: Pick<DshExecutor, 'activeCount'>
   readonly health: Record<string, Health>
   readonly machine: Machine
-  readonly masterId: string
+  /** 后台调度（orchestrator）窗口 id；不是主人的对话窗口。 */
+  readonly orchestratorSessionId: string
+  /** @deprecated 兼容别名，等同 orchestratorSessionId；新调用方请读 orchestratorSessionId。 */
+  readonly masterId?: string
+  /** 唯一面向主人的对话窗口 id；未配置时为空字符串。 */
+  readonly frontSessionId: string
+  /** 调度窗口 id 误撞 frontSessionId 并被拒绝时显示的警告。 */
+  readonly frontBackWarning?: string
   /** Resolves once startup finishes or setup determines what is still missing. */
   readonly ready: Promise<void>
   /** Resolved deployment; throws if read while waiting for setup (`!configured()`). */
@@ -106,7 +113,9 @@ export function stateView(runtime: HttpHost) {
   const settings = runtime.store.settings()
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
-    masterId: runtime.masterId, paused: settings.paused, health: runtime.health }
+    orchestratorSessionId: runtime.orchestratorSessionId, masterId: runtime.orchestratorSessionId,
+    frontSessionId: runtime.frontSessionId, frontBackWarning: runtime.frontBackWarning ?? null,
+    paused: settings.paused, health: runtime.health }
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })
 const setupState = (runtime: HttpHost): SetupState => ({ deployment: runtime.configured() ? runtime.deployment : undefined,
@@ -125,7 +134,8 @@ function promptsView(runtime: HttpHost, revision: number | undefined, offset: nu
   // Each built-in part with the key of its text, which an override records as its base, and for the overrides shown whose
   // built-in text changed since, the text they were edited from when known.
   const parts = Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) }))
-  return { masterId: runtime.masterId, current: shown, defaults: defaultPrompts(), sections: TEAM_SECTIONS, skillName: SKILL_NAME.source,
+  return { orchestratorSessionId: runtime.orchestratorSessionId, masterId: runtime.orchestratorSessionId,
+    current: shown, defaults: defaultPrompts(), sections: TEAM_SECTIONS, skillName: SKILL_NAME.source,
     builtin: Object.keys(sourceSkills), skillPrefix: SKILL_PREFIX, parts, defaultChanged: runtime.prompts.defaultChanged(shown.config),
     ...runtime.sessions.status(), ...runtime.prompts.history(offset) }
 }

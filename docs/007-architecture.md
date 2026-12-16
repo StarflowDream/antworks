@@ -333,7 +333,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
-| `src/app/master-session.ts` | `pickMasterSessionId`: chooses the orchestrator's main Session id from explicit config/environment, the stored id or the generated fallback, and reports whether an existing window's title/permissions are adopted |
+| `src/app/master-session.ts` | `pickMasterSessionId`: chooses the background dispatcher (orchestrator) window id from explicit config/environment, the stored id or the generated fallback; reports whether an existing window's title/permissions are adopted and refuses an id that names the human-facing `frontSessionId` |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
@@ -415,7 +415,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/local.spec.ts` | The local mailbox Source: message-to-Trigger mapping, Thread roots, the agent's own messages dropped, poll positions, idempotent replies, scope |
 | `tests/bili-comments.spec.ts` | The Bilibili comments Source: recent-video selection, top-level comment to Trigger mapping, first-poll seeding and cursor deduplication |
 | `tests/watchdog.spec.ts` | The read-only watchdog scan: overdue Evals, waiting questions, stale assignments, failed reports and the one-line summary |
-| `tests/master-session.spec.ts` | `pickMasterSessionId`: precedence of config, environment, stored and fallback ids, and whether an existing window is adopted |
+| `tests/master-session.spec.ts` | `pickMasterSessionId`: precedence of config, environment, stored and fallback ids, whether an existing window is adopted, and rejection of the front window as dispatcher |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |

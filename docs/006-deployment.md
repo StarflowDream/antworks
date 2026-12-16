@@ -168,7 +168,7 @@ Agents may rely on these routes and fields. The other routes in `src/app/api.ts`
 
 | Request | Answer |
 | --- | --- |
-| `GET state` | What every page reads: `setup`, with `problem` and `feishuProblem`, each `null` or a setup problem with `place`, `code`, `values` and `detail`, and `accounts` once setup resolved them; `health`, an entry per part, below, with `state` (`starting`, `ready`, `paused` or `error`), `detail` and `at`; `load`, the Executor Sessions `running`, the Tickets `queued` and `maxWorkers`; `paused`; and `masterId` |
+| `GET state` | What every page reads: `setup`, with `problem` and `feishuProblem`, each `null` or a setup problem with `place`, `code`, `values` and `detail`, and `accounts` once setup resolved them; `health`, an entry per part, below, with `state` (`starting`, `ready`, `paused` or `error`), `detail` and `at`; `load`, the Executor Sessions `running`, the Tickets `queued` and `maxWorkers`; `paused`; `orchestratorSessionId`, the background dispatcher window; `masterId`, its deprecated compatibility alias; `frontSessionId`, the single human-facing conversation window (empty when unset); and `frontBackWarning`, a visible warning or `null` when a dispatcher id was refused because it named the front window |
 | `GET settings` | `blocks`: `policy`, `eval` and `executor`, each with its `value` and its `revision`; `sources`: the Source instances, each with `id`, `kind`, `installed`, its block's `value`, `{"enabled": …, "config": {…}}`, and `revision`, its kind's form, and its setup `problem` when it has one; `policyVersion`; and `environment`, the execution environment's `root` and `variables` |
 | `GET sources` | Each Source's status: `state` (`missing`, `off`, `error`, `setup`, `starting`, `paused` or `ready`), the `health` of its parts, its setup `problem`, the last day's `stats`, the Triggers it `filtered` in that day, and the messages it `dropped` in that day, newest drop first, each with its `channel`, `preview`, `ticket` (`id` and `title`) when it was for one, its `thread` when the store has it, and `dropped.at` and `dropped.reason`, `channelGone` or `channelIgnored` |
 | `PUT settings/<block>` with `{"value": …, "revision": n}` | Saves one block: `saved`, the block's new `revision`, `policy_changed` and `restarting`. `value` is the whole block, as `GET settings` holds it; a missing key takes its default |
@@ -273,14 +273,19 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | The panel shows "Failed to load plugins" after a DeepSeek Harness upgrade | Restart the running instance |
 | Nothing happens after a mention | Check that the author is on the Source's allowed list, the Source is on, and processing is not paused. On GitHub, a mention added by editing an Issue's body is not received; mention the agent in a comment |
 
-## Local: choosing an existing window as the dispatcher (2026-12-15)
+## Local: dispatcher window vs. human-facing front window (2026-12-17)
 
-By default, superagent creates its own main Session with an id like `orchestrator-<hash of stateDir>` and stores that id in `KV.runtime.masterId`. This local build adds a supported way to name an existing window (DSH session id) as the dispatcher instead:
+Two windows are kept apart:
 
-- Profile `dsh-superagent` config: `masterSessionId: session-<your-window-id>` and restart the profile, or
-- Environment variable: `DSH_SUPERAGENT_MASTER_SESSION_ID=session-<your-window-id>` when starting the profile (it survives the next restart because the chosen id is also persisted as the stored master id).
+- **Dispatcher window (`orchestratorSessionId`)** — the background orchestrator/main Session that receives notices, Evals and worker reports. By default superagent creates its own with an id like `orchestrator-<hash of stateDir>` and stores that id in `KV.runtime.masterId` (the stored key keeps its old name). You may name an existing window (DSH session id) as the dispatcher with profile `dsh-superagent` config `orchestratorSessionId: session-<your-window-id>`, or environment variable `DSH_SUPERAGENT_MASTER_SESSION_ID=session-<your-window-id>`.
+- **Front window (`frontSessionId`)** — the single human-facing conversation window. Set it with profile config `frontSessionId: session-<your-window-id>`; it is persisted in `KV.runtime.frontSessionId`, exposed by `GET state`, and is only a mark: the plugin never adopts it as the orchestrator, never decorates it with the router prompt/tools, and never selects `dsh-superagent-router` for it.
 
-Priority: `masterSessionId` config > `DSH_SUPERAGENT_MASTER_SESSION_ID` > stored `KV.runtime.masterId` > generated `orchestrator-<hash>`. Empty/whitespace is ignored. The configured id must match the session-id grammar `[A-Za-z0-9][A-Za-z0-9._:-]{0,200}`.
+The old config key `masterSessionId` is a deprecated compatibility alias of `orchestratorSessionId` (it names the dispatcher window, not the chat window). Priority for the dispatcher: `orchestratorSessionId` (else `masterSessionId`) config > `DSH_SUPERAGENT_MASTER_SESSION_ID` > stored `KV.runtime.masterId` > generated `orchestrator-<hash>`. Priority for the front window: `frontSessionId` config > stored `KV.runtime.frontSessionId` > empty. Empty values are ignored. Session ids must match `[A-Za-z0-9][A-Za-z0-9._:-]{0,200}`.
+
+Misconfiguration protection:
+
+- Setting `frontSessionId` equal to the configured `orchestratorSessionId` (or the legacy `masterSessionId`) is rejected when the plugin configuration loads. Setting both `orchestratorSessionId` and `masterSessionId` to different ids is rejected too.
+- If the environment variable or stored state names the front window as the dispatcher, runtime refuses it, keeps the generated dispatcher, and exposes the reason as `frontBackWarning` in `GET state` (and in the log).
 
 What adoption does when the named session already exists:
 
@@ -289,4 +294,4 @@ What adoption does when the named session already exists:
 - If the id is not an existing session, a new Session is created with the `dsh-superagent-router` preset and the usual title/permission setup.
 - Pick a normal `standard` window so the router's allow-list tools exist in its preset; a stripped worker preset may lack some of them and is not a supported dispatcher target.
 
-Equivalent runtime behavior is tested in `tests/master-session.spec.ts` (selection priority / adoption flag) and `tests/runtime.spec.ts` (`adopts a designated existing window as dispatcher without renaming it`).
+Equivalent runtime behavior is tested in `tests/master-session.spec.ts` (selection priority / adoption flag / front rejection), `tests/deployment.spec.ts` (config normalization and rejection), `tests/http.spec.ts` (`GET state` fields), and `tests/runtime.spec.ts` (dispatcher adoption, legacy alias, independent front window, refused collisions).
