@@ -75,3 +75,39 @@ it('gives up a release of subagents that does not end within 10 seconds, and can
   } finally { vi.useRealTimers() }
   expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
 })
+
+/** DSH 0.3.x exposes waitForTreeWork/listDescendants/drainDescendants instead of the old child methods. */
+function setup03(live: boolean, drainDescendants = vi.fn(async () => {})) {
+  const jobs = jobRegistry()
+  const agent = { id: 'worker-t1', status: 'idle', whenIdle: async () => {}, cancel: vi.fn() } as unknown as Agent & { status: string; cancel: ReturnType<typeof vi.fn> }
+  const childAgent = { id: 'child-1', status: 'running' } as unknown as Agent
+  const subagents = {
+    waitForTreeWork: vi.fn(async () => false),
+    listDescendants: vi.fn(async () => live ? [{ id: 'child-1', kind: 'child', activity: 'running' }] : [{ id: 'child-1', kind: 'child', activity: 'inactive' }]),
+    drainDescendants,
+  }
+  const services: Record<string, unknown> = { jobs: jobs.service, subagents }
+  const ctx = { get: (name: string) => services[name], agents: { get: (id: string) => id === 'worker-t1' ? agent : live && id === 'child-1' ? childAgent : undefined } } as unknown as Context
+  return { ctx, agent, jobs, subagents }
+}
+
+it('waits on rc.3 tree work when waitForTreeWork is present', async () => {
+  const { ctx, agent, subagents } = setup03(false)
+  expect(await untilQuiet(ctx, agent, new AbortController().signal)).toBe(true)
+  expect(subagents.waitForTreeWork).toHaveBeenCalledTimes(1)
+})
+
+it('drains rc.3 descendant trees with the parent Agent and not removed child APIs', async () => {
+  const { ctx, agent, subagents } = setup03(true)
+  await stopSubagents(ctx, agent)
+  expect(subagents.listDescendants).toHaveBeenCalledWith('worker-t1')
+  expect(subagents.drainDescendants).toHaveBeenCalledWith([agent])
+})
+
+it('does not drain rc.3 trees when only inactive children remain', async () => {
+  const { ctx, agent, subagents } = setup03(false)
+  await stopSubagents(ctx, agent)
+  expect(subagents.listDescendants).toHaveBeenCalledWith('worker-t1')
+  expect(subagents.drainDescendants).not.toHaveBeenCalled()
+  expect(agent.cancel).not.toHaveBeenCalled()
+})

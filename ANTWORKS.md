@@ -81,3 +81,14 @@
 - `src/app/store.ts` 的 `chmodSync` 在 Windows 不设置 POSIX 权限位，也不收紧 NTFS ACL（继承父目录 ACL）。测试在 win32 只验证类型/存在性，不等于“owner alone”已被代码强制；若要 Windows owner-only 安全属性需另做 ACL 加固。
 - deployment 的 Windows 假 CLI 依赖 Git for Windows 自带的 `usr/bin/bash.exe`（或 `bin/bash.exe`）；若 CI 的 Windows 没装 Git Bash，那 3 条 setup 测试不能执行假 CLI，需要改夹具或平台判定。
 - 基线里需要外部网络/账号/管理员权限的用例：本轮全量中没有把联网/账号/管理员权限用例记为通过；管理员权限缺失只影响需要创建文件符号链接的用例，已用 junction/目录替代或在 win32 跳过并记录。`npm install --legacy-peer-deps` 需要可访问 npm registry（本机成功）。
+
+## DSH 0.3.0-rc.3 桌面宿主兼容补丁（2026-12-16 22:40）
+
+桌面端 `desktop` profile 装入本包后，真实执行“从本窗口发只读任务 → Trigger → Decision(accept, explicitRouted) → Ticket → Assignment → worker → 回执”成功；但 worker 提交 `ready` 结束工单时，面板出现 `AggregateError: Stopping the background work of worker-<ticket> failed`。
+
+- 根因：本包 `src/executor/background.ts` 调用 0.2.x 的 `subagents.listChildren/drainChildren/waitForChildren`；DSH 0.3.0-rc.3 的 `SubagentRuntime` 已移除这些方法，改为 `listDescendants/drainDescendants/waitForTreeWork`。旧调用被 `stopBackground` 捕获进 `AggregateError`；本次工单已完成且无 stuck（open=0/active=0），但会持续报假红并影响真实子代理清理。
+- 修复：`src/executor/background.ts` 按方法存在性兼容两代 API；0.3.x 用 `waitForTreeWork(root)`，`listDescendants(rootSessionId)` 过滤 live child，存在 live child 时 `drainDescendants([agent])`；0.2.x 旧分支保留。
+- 新增测试：`tests/background.spec.ts` +3 条（rc.3 waitForTreeWork、drainDescendants、仅 inactive 不 drain），共 8/8。全套在清理掉宿主注入 env 的子进程环境（见下）后：**1224 tests = 1206 pass / 0 fail / 18 skip**；`npx tsc --noEmit` exit 0；`npm run build` exit 0。
+- 安装落位：rc.3 的版本闸对本包 `engines.dsh=^0.2.1-alpha.2` 不自动放行，桌面 profile `compatibility.json` 对该精确版本加了 `0.3.0-rc.3` 豁免（并已用隔离 rc.3 `--dump-config` 验证）。安装/升级前仍应先做隔离预检与 profile 备份。
+- 已知宿主副作用（本次未改）：`Setup` 的 `applyEnvironment()` 把 worker git 隔离变量与 `worker-bin` 前缀直接写进宿主 `process.env`（`GIT_CONFIG_GLOBAL`、`PATH` 等）。并入桌面共享宿主后，主会话的 shell 子进程也会继承；因此在本桌面内直接跑全量 vitest 时，`tests/runtime.spec.ts` 的 2 条“环境恢复为 undefined”断言会因初始环境已被注入而失败。清掉上述注入变量后完整套件 1206/0/18 通过。后续应改为仅对 worker 子进程作用域注入，或保留在独立 profile 运行；当前只按试运行使用。
+- 当前安全档：桌面 `eval.mode=observe`（仅可信明确请求进入工单；其余只记 `would_accept`），`dsh-superagent-bili-comments` 禁用、`dsh-superagent-github` 禁用，local 白名单为 `watchdog-test` 与 `本窗口`；待可信链路稳定后再决定是否扩大来源。
