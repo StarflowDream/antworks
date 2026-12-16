@@ -135,22 +135,29 @@ export class Sessions {
     })
   }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
-  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
+  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', options: { preserveExisting?: boolean } = {}): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
+    let created = false
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
       result = await ctx.sessionController.resolveAgent(id as SessionId)
+      created = true
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
-    ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
-    await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+    // 2026-12-15 加：显式选已有窗口做调度员时（preserveExisting），保留它原来的标题、权限（不把它提成 danger-full-access）；
+    // 只挂上 router 的提示词/工具。新开的窗口仍按旧行为设权限和改名。
+    const adopt = !created && options.preserveExisting === true
+    if (!adopt) {
+      ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+      await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+    }
     return result.agent
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
@@ -260,7 +267,10 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
+      // 2026-12-11 本地适配：这里原来写死 'bash'，Windows 上 DSH 只有 pwsh 工具，
+      // tools.restrict() 会因为「unknown global tool "bash"」直接抛错，主 Session 起不来、Eval 永远跑不到。
+      const shellTool = process.platform === 'win32' ? 'pwsh' : 'bash'
+      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', shellTool, 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
@@ -290,10 +300,14 @@ export class Sessions {
     const store = this.host.store
     const parent = scopeParentOf(agent)
     const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
+    // 2026-12-15 实测：新建 worker 时 DSH 的 preset 工具可能还没挂到 parent 作用域，allow 成了 []；
+    // 无条件 restrict({ allow: [] }) 会把 worker 的 shell 等全部遮掉，只剩本地注册的 orchestrator_* 工具（worker 报 blocked）。
+    // allow 为空时先不收紧，保留 worker preset 自带工具；非空仍照旧 restrict。
+    const guard = agent.ctx.tools.guard(() => {
       const current = store.tickets.get(ticketId)
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
-    })]
+    })
+    return allow.length ? [agent.ctx.tools.restrict({ allow }), guard] : [guard]
   }
   /**
    * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's

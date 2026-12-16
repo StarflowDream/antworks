@@ -117,7 +117,16 @@ export function policyVersion(settings: Settings): string {
   return key(POLICY_REVISION, JSON.stringify({ rules: settings.policy.rules, mode: settings.eval.mode, sources: settings.policy.sources }))
 }
 export function allowedSender(settings: Settings, actor: ActorRef): z.infer<typeof AllowedSchema> | undefined {
-  return settings.policy.sources[actor.source]?.allowed.find(entry => sameName(entry.id, actor.id))
+  const listed = settings.policy.sources[actor.source]?.allowed.find(entry => sameName(entry.id, actor.id))
+  if (listed) return listed
+  // 2026-12-11 本地适配：这台机器没有可点的面板，`policy.sources.local.allowed` 从没被写进 settings，
+  // 于是每条消息都判 not_a_member。这里给 local 源一个环境变量兜底：DSH_SUPERAGENT_LOCAL_ALLOWED（逗号分隔）。
+  // 只对 local 生效；其他源仍然完全按 settings 判。注意：它不进 policyVersion（version 是 settings 的哈希）。
+  if (actor.source === 'local' && !(settings.policy.sources.local?.allowed.length)) {
+    const env = (process.env.DSH_SUPERAGENT_LOCAL_ALLOWED || '').split(',').map(s => s.trim()).filter(Boolean)
+    if (env.some(id => sameName(id, actor.id))) return { id: actor.id }
+  }
+  return undefined
 }
 /** Look up `actor` in the Source's `bots` policy list (validated by the Source's kind), whose messages are admitted as inferred candidates at most. */
 export function listedBot(settings: Settings, actor: ActorRef): z.infer<typeof AllowedSchema> | undefined {

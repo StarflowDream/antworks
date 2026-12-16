@@ -272,3 +272,21 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | The log says the plugin is incompatible with the running dsh | Install a DeepSeek Harness version within the `engines.dsh` range |
 | The panel shows "Failed to load plugins" after a DeepSeek Harness upgrade | Restart the running instance |
 | Nothing happens after a mention | Check that the author is on the Source's allowed list, the Source is on, and processing is not paused. On GitHub, a mention added by editing an Issue's body is not received; mention the agent in a comment |
+
+## Local: choosing an existing window as the dispatcher (2026-12-15)
+
+By default, superagent creates its own main Session with an id like `orchestrator-<hash of stateDir>` and stores that id in `KV.runtime.masterId`. This local build adds a supported way to name an existing window (DSH session id) as the dispatcher instead:
+
+- Profile `dsh-superagent` config: `masterSessionId: session-<your-window-id>` and restart the profile, or
+- Environment variable: `DSH_SUPERAGENT_MASTER_SESSION_ID=session-<your-window-id>` when starting the profile (it survives the next restart because the chosen id is also persisted as the stored master id).
+
+Priority: `masterSessionId` config > `DSH_SUPERAGENT_MASTER_SESSION_ID` > stored `KV.runtime.masterId` > generated `orchestrator-<hash>`. Empty/whitespace is ignored. The configured id must match the session-id grammar `[A-Za-z0-9][A-Za-z0-9._:-]{0,200}`.
+
+What adoption does when the named session already exists:
+
+- It keeps its **existing preset**, **title**, **model**, and **permission preset** — adoption does not rename it and does not elevate it to `danger-full-access`.
+- It still decorates the session with the superagent orchestrator prompt and router tools (`restrict` to the router tool set, prompt sections, role tools).
+- If the id is not an existing session, a new Session is created with the `dsh-superagent-router` preset and the usual title/permission setup.
+- Pick a normal `standard` window so the router's allow-list tools exist in its preset; a stripped worker preset may lack some of them and is not a supported dispatcher target.
+
+Equivalent runtime behavior is tested in `tests/master-session.spec.ts` (selection priority / adoption flag) and `tests/runtime.spec.ts` (`adopts a designated existing window as dispatcher without renaming it`).

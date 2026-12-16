@@ -17,7 +17,9 @@
     "./github-watch": "./lib/github-watch.js",
     "./feishu-watch": "./lib/feishu-watch.js",
     "./package.json": "./package.json",
-    "./locale/*.json": "./locale/*.json"
+    "./locale/*.json": "./locale/*.json",
+    "./local-watch": "./lib/local-watch.js",
+    "./bili-comments-watch": "./lib/bili-comments-watch.js"
   },
   "files": [
     "lib",

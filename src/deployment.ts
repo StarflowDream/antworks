@@ -10,7 +10,10 @@ import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra
 import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
-const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
+// 2026-12-11 改（本地适配，不改上游语义）：原来的正则只收 POSIX 绝对路径 `/…`，
+// 在 Windows 上无论写 `C:/…` 还是 `C:\\…` 都会被拒（实测启动即 ValidationError）。
+// 现在同时接受盘符路径 `C:/…` 与 UNC `\\\\server\\…`，其余行为不变。
+const absolute = (description: string) => s.string().pattern(/^(\/|[A-Za-z]:[\\/]|\\\\)/).description(`${description} Absolute path.`)
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
@@ -20,10 +23,15 @@ export const Config = s.object({
     .description('Pages of thread context one assessment may read.').volatile(),
   admissionContextTimeoutMs: s.number().min(LIMITS.admissionContextTimeoutMs.min).max(LIMITS.admissionContextTimeoutMs.max).step(1)
     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
+  // 2026-12-15 本地加：指定一个已有窗口（session id）当调度员；留空 = 旧行为（自动生成的 orchestrator-<hash>）。
+  // 改这一个字段需要重启 dsh-superagent（非 volatile），与 stateDir 一样属于挂载配置。
+  masterSessionId: s.string().pattern(/^$|^[A-Za-z0-9][A-Za-z0-9._:-]{0,200}$/).default('')
+    .description('Session id of an existing window to act as the dispatcher; empty keeps the generated main Session. Restart required.'),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
   stateDir: string
+  masterSessionId?: string
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
@@ -38,8 +46,8 @@ const MOVED: Record<string, string> = {
 export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
-  const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
-  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
+  const { stateDir, masterSessionId, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
+  return { stateDir, ...(masterSessionId ? { masterSessionId } : {}), promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
 
 export const GithubAccountsSchema = z.object({
@@ -84,10 +92,13 @@ function parsed<T>(schema: z.ZodType<T>, text: string): T | undefined {
   return result.success ? result.data : undefined
 }
 /** Verify the agent's GitHub CLI identity and push access to the configured repository. */
-export async function resolveDeployment(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<Deployment> {
+export async function resolveDeployment(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? '', opts: { localOnly?: boolean } = {}): Promise<Deployment> {
   const { stateDir } = machine
   const accounts = GithubAccountsSchema.parse(github ?? {})
   const remote = accounts.repository
+  // 2026-12-11 本地适配：没有启用的 GitHub Source 时，不要求仓库与 gh CLI。
+  // 这台机器只用本地信箱 Source；仓库为空不影响 Eval 与本地执行。
+  if (opts.localOnly) return { ...machine, repository: '', github: { cli: '', login: 'dsh-superagent', noreply: 'dsh-superagent@users.noreply.github.com' } }
   if (!remote) throw new SetupError('repositoryUnset')
   if (!accounts.cli) throw new SetupError('agentCliUnset')
   let cli: string

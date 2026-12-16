@@ -10,6 +10,16 @@
     - id: dsh-superagent-feishu
       name: dsh-superagent/feishu-watch
       disabled: true
+    # Local mailbox Source (added 2026-12-11): reads <dir>/<recipient>.jsonl as events, so the
+    # engine can run without GitHub or Feishu on a single machine.
+    - id: dsh-superagent-local
+      name: dsh-superagent/local-watch
+      disabled: true
+    # Bilibili comments Source (added 2026-12-16): new top-level comments on my videos become events.
+    # The profile enables it with config (see superagent profile cordis.patch.yml).
+    - id: dsh-superagent-bili-comments
+      name: dsh-superagent/bili-comments-watch
+      disabled: true
     # The agent preset of every Executor Session (WORKER_PRESET in src/app/sessions.ts); the main Session has its own, below.
     # It is DSH's `standard` preset with only what a worker needs, and a shell whose foreground command moves to a background job
     # after 5 seconds, so a long command does not hold back a person's message, which the Session takes at its next step. Left
