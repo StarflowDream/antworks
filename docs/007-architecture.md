@@ -374,6 +374,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |
 | `src/sources/local.ts` | The local mailbox kind and plugin entry, exported as `./local-watch`: one `.jsonl` per recipient read as events, so the engine runs without GitHub or Feishu |
 | `src/sources/bili-comments.ts` | The read-only Bilibili comments kind and plugin entry, exported as `./bili-comments-watch`: polls top-level comments of recent videos into Triggers (first round seeds seen comments) |
+| `src/sources/bili-dm.ts` | The read-only Bilibili direct-message kind and plugin entry, exported as `./bili-dm-watch`: polls DM conversations and turns new incoming messages into Triggers (first round seeds seen messages) |
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
@@ -403,7 +404,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
-`src/sources/github.ts`, `src/sources/feishu.ts`, `src/sources/local.ts` and `src/sources/bili-comments.ts` are also the entries of the Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./feishu-watch`, `./local-watch` and `./bili-comments-watch`. The bundle's `cordis.patch.yml` inserts those plugins, with Feishu, local and bili-comments disabled by default.
+`src/sources/github.ts`, `src/sources/feishu.ts`, `src/sources/local.ts`, `src/sources/bili-comments.ts` and `src/sources/bili-dm.ts` are also the entries of the Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./feishu-watch`, `./local-watch`, `./bili-comments-watch` and `./bili-dm-watch`. The bundle's `cordis.patch.yml` inserts those plugins, with Feishu, local, bili-comments and bili-dm disabled by default.
 
 ## Tests
 
@@ -416,6 +417,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |
 | `tests/local.spec.ts` | The local mailbox Source: message-to-Trigger mapping, Thread roots, the agent's own messages dropped, poll positions, idempotent replies, scope |
 | `tests/bili-comments.spec.ts` | The Bilibili comments Source: recent-video selection, top-level comment to Trigger mapping, first-poll seeding and cursor deduplication |
+| `tests/bili-dm.spec.ts` | The Bilibili direct-message Source: credential loading and headers, conversation polling, first-poll seeding, uid:msg_key deduplication, fromMe/empty filtering, new-message Triggers and error health reporting |
 | `tests/watchdog.spec.ts` | The read-only watchdog scan: overdue Evals, waiting questions, stale assignments, failed reports and the one-line summary |
 | `tests/master-session.spec.ts` | `pickMasterSessionId`: precedence of config, environment, stored and fallback ids, whether an existing window is adopted, and rejection of the front window as dispatcher |
 | `tests/session-origin.spec.ts` | Hidden orchestrator and worker Sessions: creation through `ctx.agents.create` with origin `side`, preset mount, workspace attach and live model options, resolvability for prompt delivery, fallback to `sessionController.create` on older hosts, and untouched existing Sessions |
