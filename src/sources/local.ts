@@ -34,7 +34,10 @@ const KIND_SCHEMA = z.object({
     id: z.string().regex(/^[^\s/\\:*?"<>|]+$/),
     listen: z.enum(['mentions', 'all']),
   }).strict()).default([]),
+  // 降级/兼容：事件监听不可用或某次对账失败时，退回原来的按 pollSeconds 轮询。原有配置键与范围保持不变。
   pollSeconds: z.number().int().min(5).max(3600).default(15),
+  // 事件驱动为主：监听期间每隔 reconcileSeconds 完整对账一次，补收可能漏掉的 fs.watch 事件。
+  reconcileSeconds: z.number().int().min(5).max(3600).default(60),
 }).strict()
 export type LocalConfig = z.infer<typeof KIND_SCHEMA>
 
@@ -123,7 +126,10 @@ export const localKind: SourceKind<LocalConfig> = {
           { value: 'mentions', label: { zh: '仅直接点名', en: 'Addressed only' } },
           { value: 'all', label: { zh: '全部消息', en: 'All messages' } }] },
       ] },
-    { key: 'pollSeconds', type: 'number', advanced: true, min: 5, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' } },
+    { key: 'pollSeconds', type: 'number', advanced: true, min: 5, max: 3600, label: { zh: '降级轮询间隔 / 秒', en: 'Fallback polling interval / seconds' },
+      hint: { zh: '事件监听不可用时退回按此间隔轮询；原有配置继续有效。', en: 'Polling interval used when watching is unavailable; existing configs keep working.' } },
+    { key: 'reconcileSeconds', type: 'number', advanced: true, min: 5, max: 3600, label: { zh: '兜底对账间隔 / 秒', en: 'Reconciliation interval / seconds' },
+      hint: { zh: '事件驱动为主；每隔这么久完整对账一次，补收可能漏掉的变化。', en: 'Event-driven by default; a full reconciliation runs at this interval to catch missed changes.' } },
   ],
   health: ['local'],
   scope({ meta }, config) {
@@ -238,31 +244,195 @@ export function apply(ctx: Context): void {
   ctx.effect(() => ctx.orchestrator.sources.register(localKind), 'local: source kind')
   ctx.effect(() => {
     const controller = new AbortController()
-    const running = (async () => {
-      const source = sourceContext(ctx.orchestrator, localKind)
-      await source.ready
-      while (!controller.signal.aborted) {
-        const config = source.config<LocalConfig>(SOURCE)
-        if (!config) { await delay(2000, controller.signal); continue }
-        try {
-          await pollOnce(source, config)
-          source.report('local', health('ready', 'pollFailures', { count: '0', error: '' }))
-        } catch (error) {
-          if (controller.signal.aborted) return
-          source.report('local', { state: 'error', detail: String(error) })
-        }
-        await delay(Math.max(5, config.pollSeconds) * 1000, controller.signal)
-      }
-    })()
+    const source = sourceContext(ctx.orchestrator, localKind)
+    const running = watchLocal(source, controller.signal)
     return async () => { controller.abort(); await running }
   })
 }
 
-function delay(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise(resolve => {
-    if (signal.aborted) { resolve(); return }
-    const stop = () => { clearTimeout(timer); resolve() }
-    const timer = setTimeout(() => { signal.removeEventListener('abort', stop); resolve() }, ms)
-    signal.addEventListener('abort', stop, { once: true })
+/** 默认的防抖时长：合并一次写入引发的多个 fs.watch 通知，也让半行写入先落完整。 */
+export const DEFAULT_DEBOUNCE_MS = 150
+/** 活动期间重读配置的间隔：源被关闭/改目录或收件人时能及时停掉旧监听、换上新监听。 */
+const CONFIG_CHECK_MS = 2000
+/** 低频兜底对账的默认间隔（秒）；配置字段是 reconcileSeconds。 */
+export const DEFAULT_RECONCILE_SECONDS = 60
+
+/** fs.watch 返回值里本 Source 用到的部分；测试可注入假监听器。 */
+export interface LocalDirWatcher {
+  close(): void
+  on?(event: 'error', listener: (error: unknown) => void): unknown
+}
+export interface LocalWatchOptions {
+  /** 原始文件事件合并后多久触发一次 pollOnce；默认 DEFAULT_DEBOUNCE_MS。 */
+  debounceMs?: number
+  /** 多久重读一次 source.config 以感知启停/配置变化；默认 2000ms。 */
+  configCheckMs?: number
+  /** 监听器工厂；默认用 fs.watch 监听整个信箱目录。 */
+  watchDirectory?: (dir: string, onChange: (event: string, filename: string | null) => void) => LocalDirWatcher
+}
+
+function defaultWatchDirectory(dir: string, onChange: (event: string, filename: string | null) => void): LocalDirWatcher {
+  return fs.watch(dir, (event, filename) => onChange(event, filename == null ? null : String(filename)))
+}
+
+/** 只把信箱目录里我们关心的 <recipient>.jsonl 变化算作事件；拿不到文件名时保守地当作有关。 */
+function watchedFile(filename: string | null, recipients: LocalConfig['recipients']): boolean {
+  if (filename == null) return true
+  const base = filename.split(/[\\/]/).pop()!.toLowerCase()
+  return recipients.some(row => `${row.id}.jsonl`.toLowerCase() === base)
+}
+
+/**
+ * 事件驱动优先的 local 循环（从 apply 抽出以便测试）：
+ * - 用 fs.watch 监听 mailboxDir（Windows 上监听目录能同时覆盖新建/追加/替换文件），原始通知防抖后调用现有 pollOnce；
+ *   游标与 Trigger 映射完全由 pollOnce 决定，这里不碰 trigger/pos 语义。
+ * - 每隔 reconcileSeconds（默认 60s）无论有没有事件都跑一次 pollOnce 对账，补收丢失的监听通知；
+ * - fs.watch 创建失败或发出 error 时降级：按原来的 pollSeconds 轮询，并在每个降级轮询点重试安装监听器；
+ *   某次 pollOnce 失败也先按 pollSeconds 重试，成功后恢复低频对账。
+ * - 配置被关掉、目录或收件人变化时拆掉旧监听并按新配置立即对账一次；health 仍通过 'local' 条目上报。
+ */
+export async function watchLocal(ctx: SourceContext, signal: AbortSignal, options: LocalWatchOptions = {}): Promise<void> {
+  const debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_DEBOUNCE_MS)
+  const configCheckMs = Math.max(1, options.configCheckMs ?? CONFIG_CHECK_MS)
+  const watchDirectory = options.watchDirectory ?? defaultWatchDirectory
+
+  let dirty = false
+  let debounceTimer: ReturnType<typeof setTimeout> | undefined
+  let wakeReason = false
+  let wake: (() => void) | undefined
+  let watcher: LocalDirWatcher | undefined
+  let watcherToken = 0
+  let nextWatchAttempt = 0
+  let failed = false
+  let forcePoll = false
+  let lastPollAt = 0
+  let nextReconcile = 0
+  let lastIntervalMs = 0
+  let activeKey: string | undefined
+
+  const signalWake = () => {
+    wakeReason = true
+    const finish = wake
+    wake = undefined
+    finish?.()
+  }
+  const clearDebounce = () => {
+    if (debounceTimer !== undefined) { clearTimeout(debounceTimer); debounceTimer = undefined }
+  }
+  const stopWatching = () => {
+    clearDebounce()
+    dirty = false
+    watcherToken++
+    if (watcher) {
+      try { watcher.close() } catch { /* 监听器已经关闭 */ }
+      watcher = undefined
+    }
+  }
+  const waitFor = (ms: number): Promise<void> => new Promise(resolve => {
+    if (signal.aborted || wakeReason) { resolve(); return }
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      if (wake === finish) wake = undefined
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    signal.addEventListener('abort', finish, { once: true })
+    wake = finish
   })
+
+  await ctx.ready
+  try {
+    while (!signal.aborted) {
+      wakeReason = false
+      const config = ctx.config<LocalConfig>(SOURCE)
+      if (!config) {
+        stopWatching()
+        activeKey = undefined
+        failed = false
+        forcePoll = false
+        lastPollAt = 0
+        nextReconcile = 0
+        lastIntervalMs = 0
+        await waitFor(configCheckMs)
+        continue
+      }
+      const dir = mailboxDir(config)
+      const recipients = mailboxRecipients(config)
+      const configKey = JSON.stringify([dir, recipients])
+      if (configKey !== activeKey) {
+        stopWatching()
+        activeKey = configKey
+        nextWatchAttempt = 0
+        failed = false
+        forcePoll = false
+        lastPollAt = 0
+        nextReconcile = 0
+        lastIntervalMs = 0
+      }
+      const pollMs = Math.max(5, config.pollSeconds) * 1000
+      const reconcileMs = Math.max(5, config.reconcileSeconds ?? DEFAULT_RECONCILE_SECONDS) * 1000
+      const now = Date.now()
+      if (dir && !watcher && now >= nextWatchAttempt) {
+        nextWatchAttempt = now + pollMs
+        if (fs.existsSync(dir)) {
+          const token = ++watcherToken
+          try {
+            const created = watchDirectory(dir, (_event, filename) => {
+              if (token !== watcherToken) return
+              if (!watchedFile(filename, recipients)) return
+              dirty = true
+              clearDebounce()
+              debounceTimer = setTimeout(() => { debounceTimer = undefined; signalWake() }, debounceMs)
+            })
+            watcher = created
+            created.on?.('error', () => {
+              if (token !== watcherToken) return
+              watcherToken++
+              try { created.close() } catch { /* 监听器已经关闭 */ }
+              watcher = undefined
+              nextWatchAttempt = Date.now() + pollMs
+              signalWake()
+            })
+            // 刚装好监听器时补对一次账：覆盖降级期间（或目录刚出现时）没有事件可依赖的窗口。
+            forcePoll = true
+          } catch {
+            watcherToken++
+            watcher = undefined
+          }
+        }
+      }
+      const watching = watcher !== undefined
+      const intervalMs = watching && !failed ? reconcileMs : pollMs
+      if (lastPollAt > 0 && intervalMs !== lastIntervalMs) nextReconcile = lastPollAt + intervalMs
+      lastIntervalMs = intervalMs
+      const due = forcePoll || lastPollAt === 0 || Date.now() >= nextReconcile
+      const debounced = dirty && debounceTimer === undefined
+      if (due || debounced) {
+        dirty = false
+        clearDebounce()
+        forcePoll = false
+        try {
+          await pollOnce(ctx, config)
+          ctx.report('local', health('ready', 'pollFailures', { count: '0', error: '' }))
+          failed = false
+        } catch (error) {
+          if (signal.aborted) break
+          ctx.report('local', { state: 'error', detail: String(error) })
+          failed = true
+        }
+        lastPollAt = Date.now()
+        const afterMs = watcher !== undefined && !failed ? reconcileMs : pollMs
+        lastIntervalMs = afterMs
+        nextReconcile = lastPollAt + afterMs
+        continue
+      }
+      await waitFor(Math.max(1, Math.min(nextReconcile - Date.now(), configCheckMs)))
+    }
+  } finally {
+    stopWatching()
+  }
 }
