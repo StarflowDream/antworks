@@ -53,7 +53,7 @@ it('follows the last day\'s counts to the status of each stage', async () => {
   expect(text()).toContain(zh['reason.source_disabled'])
 })
 
-it('offers each Ticket that needs a person its actions on the overview: answer in its Channel, retry or open a failed worker, and stop',
+it('offers each Ticket that needs a person its actions on the overview: answer in its Channel, retry, and stop (no door into the worker session)',
   async () => {
   await mount()
   expect(all('.dt-ticket-actions a').map(link => [link.textContent, link.getAttribute('href')])).toEqual([['去飞书回答',
@@ -62,8 +62,8 @@ it('offers each Ticket that needs a person its actions on the overview: answer i
   await click(zh.retry)
   await click(zh.confirm)
   expect(server.requests.some(request => request.path === 'tickets/t4/retry' && request.method === 'POST')).toBe(true)
-  await click(all('.dt-ticket-actions button').find(button => button.textContent === '打开 Session')!)
-  expect(server.opened).toEqual(['worker-t4'])
+  expect(all('.dt-ticket-actions button').some(button => button.textContent === '打开 Session')).toBe(false)
+  expect(server.opened).toEqual([])
   await click(all('.dt-ticket-actions button').filter(button => button.textContent === '停止').at(-1)!)
   await click(zh.confirm)
   expect(server.requests.some(request => request.path === 'tickets/t4/stop' && request.method === 'POST')).toBe(true)

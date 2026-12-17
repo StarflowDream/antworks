@@ -35,11 +35,6 @@ async function render(entry: Entry, props: Record<string, unknown>) {
   for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   return { container, dispose: () => { act(() => { root.unmount() }); container.remove() } }
 }
-const openMaster = async (container: HTMLElement) => {
-  const button = [...container.querySelectorAll('button')].find(item => item.textContent === zh.openMaster)!
-  await act(async () => { button.click() })
-  for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
-}
 const serve = (warning: string | null = null) => vi.stubGlobal('fetch', vi.fn(async (url: string) => {
   const path = new URL(url, 'http://127.0.0.1').pathname.replace('/orchestrator/api/', '')
   if (path === 'overview') return Response.json({ problems: [], person: [], executor: { running: 0, queued: 0, maxWorkers: 3, idle: 0 }, flow: { triggers: 0, filtered: 0, judged: 0, accepted: 0, evaluating: 0 }, policyVersion: 'v' })
@@ -60,25 +55,14 @@ it('registers a localized main panel, sidebar entry and Plugin Manager row page,
   expect(nav.options.label?.()).toBe('Superagent')
 })
 
-it('labels the dispatcher button 调度窗口 and opens the orchestrator window, not the front conversation window', async () => {
+it('keeps the dispatcher in the background: the panel has no button that opens the orchestrator session', async () => {
   serve()
   const { ctx, main } = fixture(['master'])
   const view = await render(main, { t })
-  expect(zh.openMaster).toBe('打开调度窗口')
-  const button = [...view.container.querySelectorAll('button')].find(item => item.textContent === zh.openMaster)!
-  expect(button.getAttribute('title')).toBe(zh.openMasterHint)
-  await openMaster(view.container)
-  expect(ctx.uiWorkspace.openSession).toHaveBeenCalledExactlyOnceWith('master')
-  view.dispose()
-})
-
-it('reports a Session missing from the catalog in the interface language', async () => {
-  serve()
-  const { ctx, main } = fixture([])
-  const view = await render(main, { t })
-  await openMaster(view.container)
+  const buttons = [...view.container.querySelectorAll('button')]
+  expect(buttons.some(item => item.textContent === zh.openMaster)).toBe(false)
+  expect(buttons.some(item => item.getAttribute('title') === zh.openMasterHint)).toBe(false)
   expect(ctx.uiWorkspace.openSession).not.toHaveBeenCalled()
-  expect(document.body.textContent).toContain(zh.sessionNotListed)
   view.dispose()
 })
 

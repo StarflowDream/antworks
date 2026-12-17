@@ -98,8 +98,8 @@ function SearchResults({ result, query, onClose }: { result: SearchView; query: 
   </div>
 }
 
-function Header({ orchestratorSessionId }: { orchestratorSessionId: string | undefined }) {
-  const { t, call, openSession, notify } = usePanel()
+function Header() {
+  const { t, call, notify } = usePanel()
   const [glossary, setGlossary] = useState(false)
   const [query, setQuery] = useState('')
   const [result, setResult] = useState<{ query: string; value: SearchView }>()
@@ -131,9 +131,6 @@ function Header({ orchestratorSessionId }: { orchestratorSessionId: string | und
       </form>
       <Button variant="ghost" size="sm" icon={<Icon name="question" />} aria-label={t('glossary')} title={t('glossary')} aria-haspopup="dialog"
         onClick={() => setGlossary(true)} />
-      <Button variant="outline" size="sm" icon={<Icon name="session" size={14} />} disabled={!orchestratorSessionId}
-        title={t('openMasterHint')}
-        onClick={() => { if (orchestratorSessionId) openSession(orchestratorSessionId).catch(failure => notify(errorText(failure))) }}>{t('openMaster')}</Button>
     </div>
     <Glossary open={glossary} onClose={() => setGlossary(false)} />
   </header>
@@ -161,7 +158,7 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
   })()
   return <div className="dt-page">
     <div className="dt-column">
-      <Header orchestratorSessionId={state?.orchestratorSessionId} />
+      <Header />
       {state?.frontBackWarning && <p className="dt-error" role="status">{state.frontBackWarning}</p>}
       {error && state && <p className="dt-error" role="status">{error.message}</p>}
       <SegmentedTabs className="dt-tabs" label={t('pagesLabel')} value={route.page} onChange={openTab}
