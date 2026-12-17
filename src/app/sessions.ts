@@ -229,6 +229,13 @@ export class Sessions {
           setup: async agentCtx => { await hidden.mountPreset(agentCtx, resolved.id) },
         })
         await hidden.attach(id as SessionId)
+        // 2026-12-17: a hidden internal Session (origin:'side') is invisible, but its freshly created workspace
+        // registration still shows up as an empty group in the sidebar / workspace picker. Keep the directory and
+        // Session log; drop only the workspace registration so dispatcher/worker runs leave no visible trace.
+        try {
+          const registry = ctx.workspaceRegistry as unknown as { delete?: (id: unknown) => Promise<boolean> }
+          if (typeof registry.delete === 'function') await registry.delete(workspace.id)
+        } catch { /* cleanup best-effort: never block an internal Session on registry hygiene */ }
       } else {
         // A host without that creation shape keeps the previous ordinary path: the Session is visible, but it still works.
         await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id, agentPreset })
