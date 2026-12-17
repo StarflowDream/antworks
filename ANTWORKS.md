@@ -9,11 +9,12 @@
    - 修改 `src/app/runtime.ts`、`sessions.ts`、`setup.ts`、`src/deployment.ts`、`src/policy.ts`、`cordis.patch.yml`、`package.json`、`tsdown.config.ts`、`docs/006-deployment.md`、`docs/007-architecture.md` 及对应 tests（delivery/runtime spec）；
    - 配套新增 tests：`tests/local.spec.ts`、`tests/master-session.spec.ts`、`tests/watchdog.spec.ts`。
 2. **B站评论源** `src/sources/bili-comments.ts`（+ `tests/bili-comments.spec.ts`）：
-   - 只读：直接调 B站 `/x/v2/reply` 取 `videos.json` 最新 `videos` 支（默认 4）的第一页顶层评论；
-   - 首轮只种已见游标不产出 Trigger；一条顶层评论 → 一个 Trigger/Thread（`thread=bv:rpid`）， `actor=评论者`，`human:true`；无 channel（**不自动回评论**）；
+   - 轮询：直接调 B站 `/x/v2/reply` 取 `videos.json` 最新 `videos` 支（默认 4）的第一页顶层评论；
+   - 首轮只种已见游标不产出 Trigger；一条顶层评论 → 一个 Trigger/Thread（`thread=bv:rpid`），actor=评论者，human:true，带 channel（`thread=bili-comments:bv:rpid`，`address={bv,oid,rpid}`）；worker 的回复经 outbox POST `/x/v2/reply/add` 回到该评论（`csrf=bili_jct`、`plat=1`）；
    - 配置：`pollSeconds`（60–86400，默认 1800）、`pageSize`（1–20，默认 10）、`videos`（1–36，默认 4）；默认 30 分钟轮询是被 412 风控教训后的保守值，可调低。
    - 路径不写死：`ANTWORKS_BILI_VIDEOS`（默认 `~/.dsh/antworks/videos.json`）、`ANTWORKS_BILI_CREDENTIAL`（默认 `~/.dsh/antworks/bili_credential.json`）。
-3. **`ops/`**：watchdog / verifier 独立循环（从作者 `_scratch/superagent` 收进来的 4 个 `.mjs`，导入路径改成相对 `../src/...`；`verifier.mjs` 的声明白名单接受 `handoff.mjs --verify` 且工作区由 `ANTWORKS_VERIFY_WS` 指）。不含任何 `run-*.cmd/vbs` 个人路径包装。
+3. **B站出站通道**（2026-12-17 补）：`src/sources/bili-api.ts` 是两个 B站源共用的凭据/Cookie 与 WBI 签名（`wbiMixinKey`、`signWbiQuery`、短缓存 nav 密钥）；`src/sources/bili-dm.ts` 的 Trigger 带 channel（`thread=bili-dm:<uid>`），`kind.channel.send` 以 WBI（`w_rid`+`wts`）、`csrf=bili_jct` 发纯文本私信到 `/web_im/v1/web_im/send_msg`，`link` 返回 B站私信 UID 标签。两个源的失败策略一致：412/非 JSON/业务 `code!=0`/目标非法等终态失败抛可读 `BiliOutboundError` 后由 channel 转成 `'gone'`，outbox 结算为 `dropped/channelGone` 并**停止重试**（代价：消息不会自动重发，回执不保留错误文本，只留宿主日志 `console.warn`）；仅超时/网络异常抛给 outbox 按 5s→…→300s 退避。B站接口无幂等键，已成功但响应丢失后的重试可能重复；未做真实外网发送验证。
+4. **`ops/`**：watchdog / verifier 独立循环（从作者 `_scratch/superagent` 收进来的 4 个 `.mjs`，导入路径改成相对 `../src/...`；`verifier.mjs` 的声明白名单接受 `handoff.mjs --verify` 且工作区由 `ANTWORKS_VERIFY_WS` 指）。不含任何 `run-*.cmd/vbs` 个人路径包装。
 
 ## 依赖 / 构建
 
@@ -43,7 +44,7 @@
 ## 已知限制
 
 - 仅本机 Windows 验证；Linux/macOS 未测（补丁里有 Windows 适配）。
-- `bili-comments` 只读顶层评论一页，不回评论、不抓楼中楼；风控 412 时只是报错等下次轮询；没有退避算法（固定间隔）。
+- `bili-comments` 轮询顶层评论一页、不抓楼中楼；评论/私信出站只发纯文本、没有幂等键（超时重试可能重复）；412/非 JSON/code!=0 为防撞风控直接丢弃不自动重发；出站签名与请求格式仅对照参考库与 mock 测试，未真实外网发送验证。
 - worker 权限未做最小化（沿用 superagent 的可写工作区设置）。
 - 上游 `lib/` 是构建产物不入库；DSH 装载需要先 build（或用 `tsdown` 产出的发布布局）。
 - `ops/` 是作者机器流程的抽离，未在干净环境实测。

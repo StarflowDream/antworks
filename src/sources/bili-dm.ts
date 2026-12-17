@@ -1,28 +1,36 @@
 /**
- * Bilibili Direct Messages Source —— 把 B站私信接成只读事件源（2026-12-17 加）。
+ * Bilibili Direct Messages Source —— 把 B站私信接成事件源，并可经 outbox 回私信（2026-12-17 加）。
  *
  * 做法：读 ~/.dsh/antworks/bili_credential.json 的登录 Cookie，轮询 get_sessions 会话列表；
  * 对 unread>0 或 lastTs 变化的会话 GET fetch_session_msgs 取最近 size 条非本人消息。
  * 映射：
  *   Trigger = 一条对方发来的非空私信（id = key('bili-dm', `${uid}:${msg_key||msg_seqno||ts}`)）
- *   Thread  = uid，即 `bili-dm:<uid>`（同一 B站用户的私信归在一个 Thread）
- *   Actor   = 对方 uid（human: true, addressed: 'direct'，只读，不带 channel）
- *   Channel = 无（不自动回私信；要不要回、怎么回仍归主会话）
+ *   Thread  = uid，即 bili-dm:<uid>（同一 B站用户的私信归在一个 Thread）
+ *   Actor   = 对方 uid（human: true, addressed: 'direct'）
+ *   Channel = { source:'bili-dm', thread:`bili-dm:<uid>`, address:{ uid } }；worker 的 reply 经 outbox
+ *             POST /web_im/v1/web_im/send_msg 发回对方（WBI 签名 + csrf=bili_jct），纯文本 msg_type=1。
  *
  * 两件安全/节流设计：
  *   1) 首轮 seed：第一次成功轮询时把已有消息全部记为已见、不产出 Trigger，避免历史私信一次性灌进 superagent；
  *      之后只发未见过的 (uid, msg_key) 或未读数仍 >0 的会话里新出现的消息。
  *   2) 默认 120 秒轮询，最小 60 秒；每轮出错由插件循环上报 health error，下一轮继续（固定间隔，不做退避）。
+ *
+ * 出站失败策略见 sendDmMessage / sendDmWithPolicy：412、非 JSON、业务 code!=0 等明确拒绝返回 'gone'
+ * 让 outbox 停止重试（代价：回执记 dropped/channelGone，不再自动重发）；仅超时/网络异常抛给 outbox 指数退避。
  */
-import { readFileSync } from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
-import { key, type Trigger } from '../core/index.ts'
+import { key, type OutboundMessage, type Trigger } from '../core/index.ts'
 import { record } from '../kv.ts'
+import {
+  BILI_USER_AGENT, BiliOutboundError, biliCookieHeader, credentialFile, getWbiMixinKey, loadCredential, settleBiliDelivery, signWbiQuery,
+  type BiliCredential,
+} from './bili-api.ts'
 import { sourceContext, type SourceContext } from './host.ts'
 import type { SourceKind } from './kind.ts'
+
+export { DEFAULT_CREDENTIAL_FILE, credentialFile, loadCredential } from './bili-api.ts'
+export type { BiliCredential } from './bili-api.ts'
 
 export const SOURCE = 'bili-dm'
 const KIND_SCHEMA = z.object({
@@ -31,52 +39,14 @@ const KIND_SCHEMA = z.object({
 }).strict()
 export type BiliDmConfig = z.infer<typeof KIND_SCHEMA>
 
-export type BiliCredential = {
-  sessdata: string
-  bili_jct?: string
-  buvid3?: string
-  dedeuserid: string
-}
-
-export const DEFAULT_CREDENTIAL_FILE = path.join(os.homedir(), '.dsh', 'antworks', 'bili_credential.json')
-
-/** 凭据路径：默认 ~/.dsh/antworks/bili_credential.json，可用 ANTWORKS_BILI_CREDENTIAL 覆盖（与 bili-comments 一致）。 */
-export function credentialFile(): string {
-  return process.env.ANTWORKS_BILI_CREDENTIAL || DEFAULT_CREDENTIAL_FILE
-}
-
-/** 读凭据（绝不把内容写进错误或日志）。 */
-export function loadCredential(file = credentialFile()): BiliCredential {
-  let raw: Record<string, unknown>
-  try {
-    raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
-  } catch (error) {
-    throw new Error('无法读取 B站私信凭据 ' + file + ': ' + (error instanceof Error ? error.message : String(error)))
-  }
-  const text = (value: unknown): string => (typeof value === 'string' || typeof value === 'number') ? String(value).trim() : ''
-  const sessdata = text(raw?.sessdata)
-  const dedeuserid = text(raw?.dedeuserid)
-  if (!sessdata || !dedeuserid) throw new Error('B站私信凭据缺少 sessdata 或 dedeuserid: ' + file)
-  const bili_jct = text(raw?.bili_jct)
-  const buvid3 = text(raw?.buvid3)
-  return { sessdata, ...(bili_jct ? { bili_jct } : {}), ...(buvid3 ? { buvid3 } : {}), dedeuserid }
-}
-
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0 Safari/537.36'
 const API = 'https://api.vc.bilibili.com'
 
 export function biliDmHeaders(cred: BiliCredential): Record<string, string> {
-  const cookie = [
-    'SESSDATA=' + cred.sessdata,
-    ...(cred.bili_jct ? ['bili_jct=' + cred.bili_jct] : []),
-    ...(cred.buvid3 ? ['buvid3=' + cred.buvid3] : []),
-    'DedeUserID=' + cred.dedeuserid,
-  ].join('; ')
   return {
-    'User-Agent': UA,
+    'User-Agent': BILI_USER_AGENT,
     Referer: 'https://message.bilibili.com/',
     Origin: 'https://message.bilibili.com',
-    Cookie: cookie,
+    Cookie: biliCookieHeader(cred),
   }
 }
 
@@ -156,7 +126,7 @@ export async function fetchSessionMsgs(cred: BiliCredential, uid: string, size =
 
 export const dmKeyId = (uid: string, msgKey: string): string => uid + ':' + msgKey
 
-/** 一条非本人、非空的私信 → Trigger。只读：不带 channel。 */
+/** 一条非本人、非空的私信 → Trigger，带能回私信的 channel（thread 与 Thread key 一致）。 */
 export function dmTrigger(uid: string, row: BiliDmMessage): Trigger | undefined {
   if (!uid || !row || row.fromMe || !row.key) return undefined
   const text = String(row.text ?? '').trim()
@@ -172,6 +142,7 @@ export function dmTrigger(uid: string, row: BiliDmMessage): Trigger | undefined 
     addressed: 'direct',
     at,
     text: 'B站私信 · uid ' + uid + '：' + text,
+    channel: { source: SOURCE, thread: 'bili-dm:' + uid, address: { uid: String(uid) } },
     meta: { uid, key: row.key, msgKey: row.key, ts: row.ts, text, at, from: uid, kind: row.kind },
   }
 }
@@ -231,12 +202,97 @@ export async function pollOnce(
   return { sessions: sessions.length, fetched, fresh, emitted, seeded }
 }
 
+/** bilibili_api/session.py:421 的 send_msg 默认 dev_id（公开常量，不是本机标识）。 */
+export const BILI_DM_DEV_ID = 'A6716E9A-7CE3-47AF-994B-F0B34178D28D'
+export type BiliDmSendOptions = {
+  fetch?: typeof fetch
+  timeoutMs?: number
+  /** 测试/预取用：直接给 mixin key，跳过 nav 请求与缓存。 */
+  mixinKey?: string
+  /** 测试用固定秒级时间戳；默认当前时间。 */
+  nowSeconds?: number
+}
+
+/**
+ * 发一条纯文本私信：POST /web_im/v1/web_im/send_msg?...，x-www-form-urlencoded。
+ * 对照 bilibili_api 17.4.2 session.py:360 send_msg 与 utils/network.py:1927 _enc_wbi：
+ *   query 带 w_sender_uid、w_receiver_id、wts、web_location=1550101、w_rid（MD5 签名，缺一不可）；
+ *   body 带 msg[...] 全字段、csrf/csrf_token=bili_jct。
+ * 失败一律抛 BiliOutboundError：412/非 JSON/code!=0 等为不可重试（retryable=false），
+ * 超时/网络异常为可重试（retryable=true）；本函数不自行重试、也没有幂等键（见 sendDmWithPolicy 注释）。
+ */
+export async function sendDmMessage(cred: BiliCredential, uid: string, text: string, options: BiliDmSendOptions = {}): Promise<'sent'> {
+  if (!cred.bili_jct) throw new Error('B站凭据缺少 bili_jct，无法发送私信: ' + credentialFile())
+  const target = String(uid ?? '').trim()
+  if (!/^[1-9]\d*$/.test(target)) throw new BiliOutboundError('B站私信目标 UID 无效：' + JSON.stringify(uid) + '，未发送', false)
+  const sender = String(cred.dedeuserid ?? '').trim()
+  if (!/^[1-9]\d*$/.test(sender)) throw new Error('B站凭据 dedeuserid 无效，无法发送私信: ' + credentialFile())
+  if (!String(text ?? '').trim()) throw new BiliOutboundError('B站私信内容为空，未发送', false)
+  const fetchImpl = options.fetch ?? globalThis.fetch
+  const timeoutMs = options.timeoutMs ?? 20000
+  const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000)
+  const mixinKey = options.mixinKey ?? await getWbiMixinKey(cred, fetchImpl, timeoutMs)
+  const signed = signWbiQuery({ w_sender_uid: sender, w_receiver_id: target }, mixinKey, nowSeconds)
+  const body = new URLSearchParams({
+    'msg[sender_uid]': sender,
+    'msg[receiver_id]': target,
+    'msg[receiver_type]': '1',
+    'msg[msg_type]': '1',
+    'msg[msg_status]': '0',
+    'msg[content]': JSON.stringify({ content: String(text) }),
+    'msg[dev_id]': BILI_DM_DEV_ID,
+    'msg[new_face_version]': '0',
+    'msg[timestamp]': String(signed.wts),
+    'csrf': cred.bili_jct,
+    'csrf_token': cred.bili_jct,
+    'from_filework': '0',
+    'build': '0',
+    'mobi_app': 'web',
+  })
+  const headers = { ...biliDmHeaders(cred), 'Content-Type': 'application/x-www-form-urlencoded' }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    let res: Response
+    try {
+      res = await fetchImpl(API + '/web_im/v1/web_im/send_msg?' + signed.query, { method: 'POST', headers, body, signal: controller.signal })
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw new BiliOutboundError('B站私信发送请求超时（可能已发出，重试有重复风险）', true)
+      throw new BiliOutboundError('B站私信发送网络请求失败：' + (error instanceof Error ? error.message : String(error)), true)
+    }
+    if (res.status === 412) throw new BiliOutboundError('B站 412 风控，私信未发出（等 10 分钟以上再试，已停止自动重试）', false)
+    let data: any
+    try { data = await res.json() } catch { throw new BiliOutboundError('B站私信接口返回非 JSON（可能风控），私信未发出：HTTP ' + res.status, false) }
+    if (!data || data.code !== 0) {
+      const code = data?.code ?? '?'
+      const message = data?.message ?? data?.msg ?? ''
+      throw new BiliOutboundError(('B站私信发送失败：code ' + code + ' ' + message).trim() + '（HTTP ' + res.status + '）', false)
+    }
+    return 'sent'
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * 出站重试策略（供 channel.send 使用）：
+ *   - 幂等性：outbox 本身按 message.id 只排队/投递一次；但 B站 send_msg 没有幂等 token，
+ *     若服务端已收下而响应超时/断线，outbox 的传输层重试可能造成重复私信（尽力而为的边界）。
+ *   - 可重试：只有 fetch 超时/网络异常抛给 outbox，按 5s→10s→…→300s 退避。
+ *   - 不可重试：412、非 JSON、业务 code!=0、目标/内容非法等转为 'gone'。代价是 outbox 将其回执
+ *     直接结算为 dropped/channelGone（不会保留原错误文本，也不会在风控解除后自动重发）；
+ *     可读原因通过 console.warn 留宿主日志，由人决定是否手动重发。
+ */
+export async function sendDmWithPolicy(cred: BiliCredential, uid: string, text: string, options: BiliDmSendOptions = {}): Promise<'sent' | 'gone'> {
+  return settleBiliDelivery('bili-dm', () => sendDmMessage(cred, uid, text, options))
+}
+
 export const biliDmKind: SourceKind<BiliDmConfig> = {
   kind: SOURCE,
   title: { zh: 'B站私信', en: 'Bilibili direct messages' },
   description: {
-    zh: '轮询 B站私信，把新收到的私信转成事件（只读，不自动回复）。',
-    en: 'Polls Bilibili direct messages and turns new incoming messages into events (read-only, no automatic replies).',
+    zh: '轮询 B站私信，把新收到的私信转成事件；回复经 outbox 以纯文本私信发回同一 UID。',
+    en: 'Polls Bilibili direct messages as events; replies go back to the same UID as plain-text DMs through the outbox.',
   },
   schema: KIND_SCHEMA,
   fields: [
@@ -264,6 +320,19 @@ export const biliDmKind: SourceKind<BiliDmConfig> = {
         messages: [{ id: String(trigger.meta.key ?? ''), from, at, text }],
         body: { uid: from },
       }
+    },
+  },
+  channel: {
+    async send(_host, message: OutboundMessage): Promise<'sent' | 'gone'> {
+      const uid = String(message.channel.address.uid ?? '').trim()
+      return sendDmWithPolicy(loadCredential(), uid, message.text)
+    },
+    link(address) {
+      const uid = String(address.uid ?? '').trim()
+      return uid
+        ? { url: 'https://message.bilibili.com/#/whisper/mid' + encodeURIComponent(uid),
+          label: { zh: 'B站私信 · UID ' + uid, en: 'Bilibili DM · UID ' + uid } }
+        : { url: '', label: { zh: 'B站私信', en: 'Bilibili direct message' } }
     },
   },
 }

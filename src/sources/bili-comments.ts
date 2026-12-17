@@ -1,29 +1,31 @@
 /**
- * Bilibili Comments Source —— 把账号「这鱼有主」视频下的**新评论**接成事件源（2026-12-16 加）。
+ * Bilibili Comments Source —— 把账号「这鱼有主」视频下的新评论接成事件源，并可经 outbox 回评（2026-12-16 加，2026-12-17 补出站）。
  *
- * 为什么：superagent 原来只接了本机信箱（夜间窗口.jsonl），信箱长期没新消息就只是待命。
- * B站评论区是真实的外部输入（提问、纠错、给数据），先接成只读事件源。
- *
- * 做法：直接读 `data/videos.json` 里**最新 N 支**视频（默认 4，别一支支全扫——2026-12-16 18:59
+ * 做法：直接读 videos.json 里最新 N 支视频（默认 4，别一支支全扫——2026-12-16 18:59
  * 头一版调 dm_io.py comments 全量 34 支，连着重启查了几次就吃了 B站 412 风控），用
- * `bili_credential.json` 的 cookie 调 `/x/v2/reply` 取第一页。映射：
+ * bili_credential.json 的 cookie 调 /x/v2/reply 取第一页。映射：
  *   Trigger = 一条顶层评论（rpids 全局唯一，id = key('bili-comments', `${bv}:${rpid}`)）
  *   Thread  = `${bv}:${rpid}`，即「一条评论 + 它下面的回复」
  *   Actor   = 评论者用户名（human: true）
- *   Channel = 无（只读，不自动回评论；要不要回、怎么回仍归主会话）
+ *   Channel = { source, thread: `bili-comments:${bv}:${rpid}`, address: { bv, oid, rpid } }（thread 与 key 约定一致）；
+ *             worker 的 reply 经 outbox POST /x/v2/reply/add 回到该评论（root=parent=rpid）。
  *
  * 两件安全/节流设计：
  *   1) **首次轮询只种下游标**：当前已有评论全部记为已见、不产出 Trigger，避免历史几十条
  *      评论一次性灌进 superagent 变成几十个待评候选；之后只发「上次之后的新 rpid」。
  *   2) 默认每 1800 秒轮询一次（dm_io.py 每次要逐支点 30+ 个视频接口，太勤会撞 B站风控）。
+ *
+ * 出站失败策略见 sendCommentReply / sendCommentWithPolicy：412、非 JSON、业务 code!=0 等明确拒绝返回
+ * 'gone' 让 outbox 停止重试（代价：回执记 dropped/channelGone，不再自动重发）；仅超时/网络异常抛给 outbox 指数退避。
  */
 import { readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
-import { key, type Trigger } from '../core/index.ts'
+import { key, type OutboundMessage, type Trigger } from '../core/index.ts'
 import { record } from '../kv.ts'
+import { BILI_USER_AGENT, BiliOutboundError, biliCookieHeader, credentialFile, loadCredential, settleBiliDelivery, type BiliCredential } from './bili-api.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { SourceKind } from './kind.ts'
 
@@ -37,9 +39,8 @@ export type BiliCommentsConfig = z.infer<typeof KIND_SCHEMA>
 
 // 2026-12-16 清洁版：账号自己的 videos.json 与 B站凭据都从环境变量给（默认 ~/.dsh/antworks/），不写死路径/账号。
 //   videos.json：数组或 {videos:[{bv, oid, ...}]}；bili_credential.json：{sessdata, bili_jct, dedeuserid}
+// 凭据加载/Cookie 与 bili-dm 共用 bili-api.ts 的 loadCredential()（ANTWORKS_BILI_CREDENTIAL 覆盖同一份）。
 const VIDEOS_FILE = process.env.ANTWORKS_BILI_VIDEOS || path.join(os.homedir(), '.dsh', 'antworks', 'videos.json')
-const CRED_FILE = process.env.ANTWORKS_BILI_CREDENTIAL || path.join(os.homedir(), '.dsh', 'antworks', 'bili_credential.json')
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0 Safari/537.36'
 
 /** dm_io.py comments 的一行输出（只看用得到的字段）。 */
 export type BiliComment = {
@@ -65,13 +66,18 @@ export function recentVideos(limit = 4, file = VIDEOS_FILE): { bv: string; oid: 
     .reverse()
 }
 
-function biliHeaders(): Record<string, string> {
-  const c = JSON.parse(readFileSync(CRED_FILE, 'utf8'))
+/** 评论请求头（轮询与回评共用同一凭据）；reply=true 时补回评所需的 Origin/Content-Type。 */
+function commentHeaders(cred: BiliCredential, reply = false): Record<string, string> {
   return {
-    'user-agent': UA,
+    'user-agent': BILI_USER_AGENT,
     referer: 'https://www.bilibili.com/',
-    cookie: `SESSDATA=${c.sessdata}; bili_jct=${c.bili_jct}; DedeUserID=${c.dedeuserid}`,
+    ...(reply ? { origin: 'https://www.bilibili.com', 'content-type': 'application/x-www-form-urlencoded' } : {}),
+    cookie: biliCookieHeader(cred),
   }
+}
+
+function biliHeaders(): Record<string, string> {
+  return commentHeaders(loadCredential())
 }
 
 /** 取评论（只读）：最新几支视频各取第一页。412/非 JSON 抛出能看懂的风控错误。 */
@@ -106,7 +112,7 @@ export async function fetchBiliComments(config: Partial<BiliCommentsConfig> = {}
 
 export const commentKeyId = (row: Pick<BiliComment, 'bv' | 'rpid'>): string => `${row.bv}:${row.rpid}`
 
-/** 一条新评论 → Trigger。只读：不带 channel。 */
+/** 一条新评论 → Trigger，带能回评的 channel（thread 与 Thread key 一致）。 */
 export function commentTrigger(row: BiliComment): Trigger | undefined {
   if (!row || !row.bv || !row.rpid || !String(row.text ?? '').trim()) return undefined
   const id = commentKeyId(row)
@@ -119,6 +125,7 @@ export function commentTrigger(row: BiliComment): Trigger | undefined {
     human: true,
     at,
     text: String(row.text),
+    channel: { source: SOURCE, thread: `bili-comments:${id}`, address: { bv: String(row.bv), oid: String(row.oid), rpid: String(row.rpid) } },
     meta: { bv: row.bv, oid: row.oid, rpid: row.rpid, uid: row.uid, like: row.like ?? 0, replied: !!row.replied, text: String(row.text), from: row.uid, at },
   }
 }
@@ -156,12 +163,76 @@ export async function pollOnce(
   return { fetched: rows.length, fresh, emitted, seeded }
 }
 
+export type BiliCommentReplyTarget = { oid: string; rpid: string }
+export type BiliCommentSendOptions = { fetch?: typeof fetch; timeoutMs?: number }
+
+/**
+ * 回一条评论：POST https://api.bilibili.com/x/v2/reply/add，x-www-form-urlencoded。
+ * 字段对齐 dsh-bili-scroll/lib/comment.mjs replyComment（type/oid/root/parent/message/csrf），并按接口补 plat=1；
+ * headers 对齐参考的 UA/Referer/Origin/Cookie（Cookie 用现有凭据文件，不另设一份）。
+ * 失败一律抛 BiliOutboundError：412/非 JSON/code!=0/目标非法为不可重试（retryable=false），
+ * 超时/网络异常为可重试（retryable=true）；本函数不自行重试。
+ */
+export async function sendCommentReply(cred: BiliCredential, target: BiliCommentReplyTarget, text: string, options: BiliCommentSendOptions = {}): Promise<'sent'> {
+  if (!cred.bili_jct) throw new Error('B站凭据缺少 bili_jct，无法回评: ' + credentialFile())
+  const oid = String(target?.oid ?? '').trim()
+  const rpid = String(target?.rpid ?? '').trim()
+  if (!/^\d+$/.test(oid) || !/^\d+$/.test(rpid)) throw new BiliOutboundError('B站回评目标缺少有效的 oid/rpid，未发送', false)
+  if (!String(text ?? '').trim()) throw new BiliOutboundError('B站评论回复内容为空，未发送', false)
+  const body = new URLSearchParams({
+    type: '1',
+    oid,
+    root: rpid,
+    parent: rpid,
+    message: String(text),
+    csrf: cred.bili_jct,
+    plat: '1',
+  })
+  const fetchImpl = options.fetch ?? globalThis.fetch
+  const timeoutMs = options.timeoutMs ?? 20000
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    let res: Response
+    try {
+      res = await fetchImpl('https://api.bilibili.com/x/v2/reply/add', { method: 'POST', headers: commentHeaders(cred, true), body, signal: controller.signal })
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw new BiliOutboundError('B站回评请求超时（可能已发出，重试有重复风险）', true)
+      throw new BiliOutboundError('B站回评网络请求失败：' + (error instanceof Error ? error.message : String(error)), true)
+    }
+    if (res.status === 412) throw new BiliOutboundError('B站 412 风控，回评未发出（等 10 分钟以上再试，已停止自动重试）', false)
+    let data: any
+    try { data = await res.json() } catch { throw new BiliOutboundError('B站评论接口返回非 JSON（可能风控），回评未发出：HTTP ' + res.status, false) }
+    if (!data || data.code !== 0) {
+      const code = data?.code ?? '?'
+      const message = data?.message ?? data?.msg ?? ''
+      throw new BiliOutboundError(('B站回评失败：code ' + code + ' ' + message).trim() + '（HTTP ' + res.status + '）', false)
+    }
+    return 'sent'
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * 出站重试策略（供 channel.send 使用）：
+ *   - 幂等性：outbox 按 message.id 只排队/投递一次；但 B站 reply/add 没有幂等 token，
+ *     服务端已收下而响应超时/断线时，outbox 对传输层错误的退避重试可能产生重复回复（尽力而为的边界）。
+ *   - 可重试：只有 fetch 超时/网络异常抛给 outbox，按 5s→10s→…→300s 退避。
+ *   - 不可重试：412、非 JSON、业务 code!=0、目标/内容非法等转为 'gone'。代价是 outbox 将其回执
+ *     直接结算为 dropped/channelGone（不保留原错误文本，也不会在风控解除后自动重发）；
+ *     可读原因通过 console.warn 留宿主日志，由人决定是否手动重发。
+ */
+export async function sendCommentWithPolicy(cred: BiliCredential, target: BiliCommentReplyTarget, text: string, options: BiliCommentSendOptions = {}): Promise<'sent' | 'gone'> {
+  return settleBiliDelivery('bili-comments', () => sendCommentReply(cred, target, text, options))
+}
+
 export const biliCommentsKind: SourceKind<BiliCommentsConfig> = {
   kind: SOURCE,
   title: { zh: 'B站评论', en: 'Bilibili comments' },
   description: {
-    zh: '读取「这鱼有主」视频下的新评论，每条新评论成一个事件（只读，不自动回复）。',
-    en: 'Reads new top-level comments on the account’s videos as events (read-only, no automatic replies).',
+    zh: '读取「这鱼有主」视频下的新评论，每条新评论成一个事件；回复经 outbox 回到对应评论。',
+    en: 'Reads new top-level comments on the account’s videos as events; replies go back to the comment through the outbox.',
   },
   schema: KIND_SCHEMA,
   fields: [
@@ -189,6 +260,23 @@ export const biliCommentsKind: SourceKind<BiliCommentsConfig> = {
       return {
         messages: [{ id: String(trigger.meta.rpid ?? ''), from, at, text }],
         body: { bv: trigger.meta.bv, rpid: trigger.meta.rpid, oid: trigger.meta.oid },
+      }
+    },
+  },
+  channel: {
+    async send(_host, message: OutboundMessage): Promise<'sent' | 'gone'> {
+      const { oid, rpid } = message.channel.address
+      return sendCommentWithPolicy(loadCredential(), { oid: String(oid ?? ''), rpid: String(rpid ?? '') }, message.text)
+    },
+    link(address) {
+      const bv = String(address.bv ?? '').trim()
+      const rpid = String(address.rpid ?? '').trim()
+      const url = bv && rpid ? 'https://www.bilibili.com/video/' + encodeURIComponent(bv) + '/#reply' + encodeURIComponent(rpid) : ''
+      return {
+        url,
+        label: rpid
+          ? { zh: 'B站评论 ' + rpid + (bv ? '（' + bv + '）' : ''), en: 'Bilibili comment ' + rpid + (bv ? ' on ' + bv : '') }
+          : { zh: 'B站评论', en: 'Bilibili comment' },
       }
     },
   },

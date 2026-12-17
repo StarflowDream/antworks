@@ -1,11 +1,13 @@
+import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
-import { threadKey, type Trigger } from '../src/core/index.ts'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { threadKey, type OutboundMessage, type Trigger } from '../src/core/index.ts'
+import { BiliOutboundError, clearWbiCache, signWbiQuery, wbiMixinKey } from '../src/sources/bili-api.ts'
 import {
-  biliDmHeaders, biliDmKind, dmKeyId, dmTrigger, fetchSessionMsgs, getSessions, inject, loadCredential, name, pollOnce, runBiliDmLoop,
-  type BiliCredential, type BiliDmConfig,
+  BILI_DM_DEV_ID, biliDmHeaders, biliDmKind, dmKeyId, dmTrigger, fetchSessionMsgs, getSessions, inject, loadCredential, name, pollOnce, runBiliDmLoop,
+  sendDmMessage, sendDmWithPolicy, type BiliCredential, type BiliDmConfig,
 } from '../src/sources/bili-dm.ts'
 
 const CRED: BiliCredential = { sessdata: 'SESS', bili_jct: 'JCT', buvid3: 'BUV', dedeuserid: '999' }
@@ -77,7 +79,12 @@ describe('bili-dm source', () => {
     expect(biliDmKind.kind).toBe('bili-dm')
     expect(biliDmKind.health).toEqual(['bili-dm'])
     expect(biliDmKind.scope?.({ meta: {} }, CONFIG)).toEqual({ listened: true, observed: true, row: 'bili-dm' })
-    expect(biliDmKind.channel).toBeUndefined()
+    expect(biliDmKind.channel).toBeDefined()
+    expect(biliDmKind.channel!.link({ uid: '100' }, {})).toEqual({
+      url: 'https://message.bilibili.com/#/whisper/mid100',
+      label: { zh: 'B站私信 · UID 100', en: 'Bilibili DM · UID 100' },
+    })
+    expect(biliDmKind.channel!.link({}, {})).toEqual({ url: '', label: { zh: 'B站私信', en: 'Bilibili direct message' } })
     expect(biliDmKind.policy!.schema.parse({})).toEqual({ allowed: [] })
     expect(biliDmKind.policy!.rows!(CONFIG as never)[0]!.id).toBe('bili-dm')
   })
@@ -221,9 +228,11 @@ describe('bili-dm source', () => {
       source: 'bili-dm', human: true, addressed: 'direct', at: new Date(1500 * 1000).toISOString(),
       actor: { source: 'bili-dm', id: '100' },
       threads: [{ source: 'bili-dm', id: '100' }],
+      channel: { source: 'bili-dm', thread: 'bili-dm:100', address: { uid: '100' } },
       meta: { uid: '100', key: 'new-1', msgKey: 'new-1', ts: 1500, text: '第一条新消息' },
     })
     expect(threadKey(first.threads[0]!)).toBe('bili-dm:100')
+    expect(first.channel?.thread).toBe(threadKey(first.threads[0]!))
     expect(first.id).toBe(dmTrigger('100', { key: 'new-1', ts: 1500, fromMe: false, text: '第一条新消息', kind: 1 })?.id)
     expect(new Set(ctx.received.map(t => t.id)).size).toBe(3)
     // unread>0 强制重拉同一批：全部已见，不重发
@@ -305,5 +314,206 @@ describe('bili-dm source', () => {
     expect(reports[1]).toMatchObject({ entry: 'bili-dm', value: { state: 'ready' } })
     expect(reports[1]!.value.detail).toContain('sessions 0')
     expect(waits).toEqual([120000, 120000])
+  })
+})
+
+
+describe('bili-dm outbound channel (WBI + send_msg)', () => {
+  // Python 参考库 bilibili_api 17.4.2 用官方示例 wbi_img 算出的向量（见 utils/network.py:1509/1915/1927）。
+  const MIXIN = 'ea1db124af3c7062474693fa704f4ff8'
+  const NOW = 1700000000
+  let dir = ''
+  let previous: string | undefined
+  beforeEach(() => {
+    previous = process.env.ANTWORKS_BILI_CREDENTIAL
+    dir = mkdtempSync(join(tmpdir(), 'bili-dm-out-'))
+    writeFileSync(join(dir, 'cred.json'), JSON.stringify(CRED), 'utf8')
+    process.env.ANTWORKS_BILI_CREDENTIAL = join(dir, 'cred.json')
+    clearWbiCache()
+  })
+  afterEach(() => {
+    clearWbiCache()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+    if (previous === undefined) delete process.env.ANTWORKS_BILI_CREDENTIAL
+    else process.env.ANTWORKS_BILI_CREDENTIAL = previous
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const dmMessage = (text = '你好，世界 🐟\n第二行', uid = '100'): OutboundMessage => ({
+    id: 'reply:bili-dm:' + uid + ':' + text,
+    channel: { source: 'bili-dm', thread: 'bili-dm:' + uid, address: { uid } },
+    text, kind: 'reply',
+  })
+
+  it('WBI 纯函数对照 Python bilibili_api 17.4.2 测试向量：mixin key 置换、去旧 w_rid/覆盖 wts、MD5 签名', () => {
+    const img = 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png'
+    const sub = 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png'
+    const mixin = wbiMixinKey(img, sub)
+    expect(mixin).toBe(MIXIN)
+    const signed = signWbiQuery({ w_sender_uid: 999, w_receiver_id: 100 }, mixin, NOW)
+    expect(signed.wts).toBe(NOW)
+    expect(signed.w_rid).toBe('ae8980813cd401c4b54ff06bff00ae8d')
+    expect(signed.query).toBe('w_receiver_id=100&w_sender_uid=999&web_location=1550101&wts=1700000000&w_rid=ae8980813cd401c4b54ff06bff00ae8d')
+    // 旧 w_rid 被丢弃、wts 被当前时间覆盖；重复调用结果稳定。
+    expect(signWbiQuery({ w_sender_uid: 999, w_receiver_id: 100, w_rid: 'old', wts: 1 }, mixin, NOW)).toEqual(signed)
+  })
+
+  it('send_msg：POST 表单 + WBI query；中文 JSON 内容、发送者/接收者/csrf/Cookie 均正确，成功返回 sent', async () => {
+    const fetchMock = vi.fn(async (): Promise<Response> => jsonResponse({ code: 0, message: '0', data: { msg_key: 'mk-new' } }))
+    const text = '你好，世界 🐟\n第二行 & a=b'
+    const result = await sendDmMessage(CRED, '100', text, { fetch: fetchMock as unknown as typeof fetch, mixinKey: MIXIN, nowSeconds: NOW })
+    expect(result).toBe('sent')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [input, init] = fetchMock.mock.calls[0]! as unknown as [string, RequestInit]
+    const url = new URL(String(input))
+    expect(url.origin + url.pathname).toBe('https://api.vc.bilibili.com/web_im/v1/web_im/send_msg')
+    expect(init.method).toBe('POST')
+    const headers = new Headers(init.headers)
+    expect(headers.get('content-type')).toBe('application/x-www-form-urlencoded')
+    expect(headers.get('user-agent')).toContain('Mozilla/5.0')
+    expect(headers.get('referer')).toBe('https://message.bilibili.com/')
+    expect(headers.get('origin')).toBe('https://message.bilibili.com')
+    const cookie = headers.get('cookie') ?? ''
+    for (const part of ['SESSDATA=SESS', 'bili_jct=JCT', 'buvid3=BUV', 'DedeUserID=999']) expect(cookie).toContain(part)
+    // 独立按参考算法算 w_rid：sorted urlencode + mixin key 的 MD5。
+    const base = 'w_receiver_id=100&w_sender_uid=999&web_location=1550101&wts=' + NOW
+    const expectedRid = createHash('md5').update(base + MIXIN, 'utf8').digest('hex')
+    expect(expectedRid).toBe('ae8980813cd401c4b54ff06bff00ae8d')
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      w_sender_uid: '999', w_receiver_id: '100', wts: String(NOW), web_location: '1550101', w_rid: expectedRid,
+    })
+    expect(url.searchParams.get('w_rid')).toHaveLength(32)
+    expect(init.body).toBeInstanceOf(URLSearchParams)
+    const rawBody = String(init.body)
+    expect(rawBody).toContain(encodeURIComponent('你好，世界'))
+    const form = init.body as URLSearchParams
+    expect(form.get('msg[sender_uid]')).toBe('999')
+    expect(form.get('msg[receiver_id]')).toBe('100')
+    expect(form.get('msg[receiver_type]')).toBe('1')
+    expect(form.get('msg[msg_type]')).toBe('1')
+    expect(form.get('msg[msg_status]')).toBe('0')
+    expect(form.get('msg[dev_id]')).toBe(BILI_DM_DEV_ID)
+    expect(form.get('msg[new_face_version]')).toBe('0')
+    expect(form.get('msg[timestamp]')).toBe(String(NOW))
+    expect(form.get('csrf')).toBe('JCT')
+    expect(form.get('csrf_token')).toBe('JCT')
+    expect(form.get('from_filework')).toBe('0')
+    expect(form.get('build')).toBe('0')
+    expect(form.get('mobi_app')).toBe('web')
+    const encoded = form.get('msg[content]')!
+    expect(encoded).toBe(JSON.stringify({ content: text }))
+    expect(JSON.parse(encoded)).toEqual({ content: text })
+    expect(JSON.parse(encoded).content).toBe(text)
+  })
+
+  it('channel.send：先 GET nav 取 wbi_img 并缓存，再用 WBI 签名的 query 发 send_msg；第二次不再取 nav', async () => {
+    const NAV = 'https://api.bilibili.com/x/web-interface/nav'
+    const img = 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png'
+    const sub = 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png'
+    const calls: Array<{ url: URL; init: RequestInit | undefined }> = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = new URL(String(input))
+      calls.push({ url, init })
+      if (url.origin + url.pathname === NAV) return jsonResponse({ code: 0, data: { wbi_img: { img_url: img, sub_url: sub } } })
+      if (url.pathname.endsWith('/web_im/v1/web_im/send_msg')) return jsonResponse({ code: 0, data: { msg_key: 'mk' } })
+      throw new Error('unexpected request ' + url.pathname)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await biliDmKind.channel!.send({} as never, dmMessage('私信正文'))
+    expect(result).toBe('sent')
+    expect(calls).toHaveLength(2)
+    expect(calls[0]!.url.origin + calls[0]!.url.pathname).toBe(NAV)
+    expect(calls[0]!.init?.method).toBe('GET')
+    const navHeaders = new Headers(calls[0]!.init?.headers)
+    expect(navHeaders.get('cookie')).toContain('SESSDATA=SESS')
+    expect(navHeaders.get('cookie')).toContain('DedeUserID=999')
+    const sendUrl = calls[1]!.url
+    expect(sendUrl.origin + sendUrl.pathname).toBe('https://api.vc.bilibili.com/web_im/v1/web_im/send_msg')
+    const params = Object.fromEntries(sendUrl.searchParams)
+    expect(params).toMatchObject({ w_sender_uid: '999', w_receiver_id: '100', web_location: '1550101' })
+    expect(Number(params.wts)).toBeGreaterThan(1700000000)
+    const expectedRid = createHash('md5').update('w_receiver_id=100&w_sender_uid=999&web_location=1550101&wts=' + params.wts + MIXIN, 'utf8').digest('hex')
+    expect(params.w_rid).toBe(expectedRid)
+    expect(new URLSearchParams(String(calls[1]!.init?.body)).get('msg[content]')).toBe(JSON.stringify({ content: '私信正文' }))
+    // 密钥缓存命中：第二次只发 send_msg，不再请求 nav。
+    fetchMock.mockClear()
+    calls.length = 0
+    expect(await biliDmKind.channel!.send({} as never, dmMessage('第二条'))).toBe('sent')
+    expect(calls.map(call => call.url.origin + call.url.pathname)).toEqual(['https://api.vc.bilibili.com/web_im/v1/web_im/send_msg'])
+  })
+
+  it.each([
+    ['HTTP 412 风控', () => jsonResponse({}, 412), /412.*风控/, /412.*风控/],
+    ['非 JSON 响应', () => ({ status: 200, json: async () => { throw new Error('bad json') } } as unknown as Response), /非 JSON/, /非 JSON/],
+    ['业务 code!=0', () => jsonResponse({ code: -101, message: '账号未登录' }), /发送失败：code -101.*账号未登录/, /code -101.*账号未登录/],
+  ])('%s：低层抛不可重试的可读 BiliOutboundError；策略返回 gone、只请求一次并告警（outbox 记 dropped）', async (_name, makeResponse, lowLevelRe, warningRe) => {
+    const fetchMock = vi.fn(async (): Promise<Response> => makeResponse())
+    const low = await sendDmMessage(CRED, '100', '回复', { fetch: fetchMock as unknown as typeof fetch, mixinKey: MIXIN, nowSeconds: NOW })
+      .then(() => undefined, (error: unknown) => error)
+    expect(low).toBeInstanceOf(BiliOutboundError)
+    expect((low as BiliOutboundError).retryable).toBe(false)
+    expect((low as Error).message).toMatch(lowLevelRe)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    fetchMock.mockClear()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const result = await sendDmWithPolicy(CRED, '100', '回复', { fetch: fetchMock as unknown as typeof fetch, mixinKey: MIXIN, nowSeconds: NOW })
+    expect(result).toBe('gone')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(warn).toHaveBeenCalledTimes(1)
+    const logged = String(warn.mock.calls[0]![0])
+    expect(logged).toMatch(warningRe)
+    expect(logged).toContain('channelGone')
+  })
+
+  it('WBI nav 失败也分级：412/非 JSON 不可重试且不发 send_msg；网络异常 retryable=true', async () => {
+    const risk = vi.fn(async (): Promise<Response> => jsonResponse({}, 412))
+    const a = await sendDmMessage(CRED, '100', '回复', { fetch: risk as unknown as typeof fetch, nowSeconds: NOW }).then(() => undefined, (error: unknown) => error)
+    expect(a).toBeInstanceOf(BiliOutboundError)
+    expect((a as BiliOutboundError).retryable).toBe(false)
+    expect((a as Error).message).toMatch(/412.*风控.*WBI/)
+    expect(risk).toHaveBeenCalledTimes(1)
+    clearWbiCache()
+    const nonJson = vi.fn(async (): Promise<Response> => ({ status: 200, json: async () => { throw new Error('bad') } } as unknown as Response))
+    const b = await sendDmMessage(CRED, '100', '回复', { fetch: nonJson as unknown as typeof fetch, nowSeconds: NOW }).then(() => undefined, (error: unknown) => error)
+    expect(b).toBeInstanceOf(BiliOutboundError)
+    expect((b as BiliOutboundError).retryable).toBe(false)
+    expect((b as Error).message).toMatch(/WBI.*非 JSON/)
+    expect(nonJson).toHaveBeenCalledTimes(1)
+    clearWbiCache()
+    const down = vi.fn(async (): Promise<Response> => { throw new Error('dns down') })
+    const c = await sendDmMessage(CRED, '100', '回复', { fetch: down as unknown as typeof fetch, nowSeconds: NOW }).then(() => undefined, (error: unknown) => error)
+    expect(c).toBeInstanceOf(BiliOutboundError)
+    expect((c as BiliOutboundError).retryable).toBe(true)
+    expect((c as Error).message).toMatch(/WBI 密钥网络请求失败.*dns down/)
+  })
+
+  it('超时/网络异常：策略原样抛出 retryable=true 的可读错误交 outbox 退避，不伪装成功或 gone', async () => {
+    const network = vi.fn(async (): Promise<Response> => { throw new Error('ECONNRESET') })
+    const low = await sendDmMessage(CRED, '100', '回复', { fetch: network as unknown as typeof fetch, mixinKey: MIXIN, nowSeconds: NOW })
+      .then(() => undefined, (error: unknown) => error)
+    expect(low).toBeInstanceOf(BiliOutboundError)
+    expect((low as BiliOutboundError).retryable).toBe(true)
+    expect((low as Error).message).toMatch(/发送网络请求失败.*ECONNRESET/)
+    await expect(sendDmWithPolicy(CRED, '100', '回复', { fetch: network as unknown as typeof fetch, mixinKey: MIXIN, nowSeconds: NOW }))
+      .rejects.toThrow(/发送网络请求失败.*ECONNRESET/)
+    expect(network).toHaveBeenCalledTimes(2)
+    const timeout = vi.fn(async (): Promise<Response> => { const error = new Error('aborted'); error.name = 'AbortError'; throw error })
+    const aborted = await sendDmMessage(CRED, '100', '回复', { fetch: timeout as unknown as typeof fetch, mixinKey: MIXIN, nowSeconds: NOW })
+      .then(() => undefined, (error: unknown) => error)
+    expect(aborted).toBeInstanceOf(BiliOutboundError)
+    expect((aborted as BiliOutboundError).retryable).toBe(true)
+    expect((aborted as Error).message).toMatch(/超时.*重复风险/)
+  })
+
+  it('缺 bili_jct 抛可读错误（不发请求、由 outbox 重试）；目标 UID/内容非法直接 gone 不请求', async () => {
+    const fetchMock = vi.fn(async (): Promise<Response> => jsonResponse({ code: 0 }))
+    await expect(sendDmWithPolicy({ ...CRED, bili_jct: undefined }, '100', '回复', { fetch: fetchMock as unknown as typeof fetch, mixinKey: MIXIN, nowSeconds: NOW }))
+      .rejects.toThrow(/bili_jct/)
+    expect(fetchMock).not.toHaveBeenCalled()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    expect(await sendDmWithPolicy(CRED, 'not-a-uid', '回复', { fetch: fetchMock as unknown as typeof fetch, mixinKey: MIXIN, nowSeconds: NOW })).toBe('gone')
+    expect(await sendDmWithPolicy(CRED, '100', '   ', { fetch: fetchMock as unknown as typeof fetch, mixinKey: MIXIN, nowSeconds: NOW })).toBe('gone')
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledTimes(2)
   })
 })
