@@ -3,6 +3,7 @@
  * Variables read by workers avoid `KEY|PASSWORD|SECRET|TOKEN` in their names because DSH strips credential-shaped variables from child environments.
  * Provides default-path guardrails rather than an OS-level security boundary, as workers run under the operator's OS user.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { realpathSync } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'
@@ -55,6 +56,55 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
     // Clear operator commit identity variables; prompts specify commit identity and operator env vars would override what a worker sets.
     GIT_AUTHOR_NAME: undefined, GIT_COMMITTER_NAME: undefined, GIT_AUTHOR_EMAIL: undefined, GIT_COMMITTER_EMAIL: undefined,
   }
+}
+
+/**
+ * Complete environment overlay for commands that run as workers: isolated git settings, cleared ambient tokens and
+ * operator identity, and the worker shim directory first on PATH. `path` is the host PATH; any spelling of the shim
+ * directory is removed before the single shim entry is put in front, so applying the overlay is idempotent.
+ */
+export function workerEnvironment(stateDir: string, path = process.env.PATH ?? ''): Record<string, string | undefined> {
+  return { ...agentVariables(stateDir), PATH: [workerBin(stateDir), withoutDirectory(path, workerBin(stateDir))].join(delimiter) }
+}
+
+/** Environment overrides of the worker tool call that owns the current async execution, when there is one. */
+const workerCall = new AsyncLocalStorage<Record<string, string | undefined>>()
+/** Shell executors whose `resolve` already adds the active worker call's environment. */
+const scopedShells = new WeakSet<object>()
+
+/**
+ * Runs `run`, normally a worker-tree tool dispatch, so every shell executor scoped with `scopeWorkerShell` adds the
+ * worker environment to the specs it resolves. AsyncLocalStorage keeps concurrent host and worker calls apart
+ * without changing `process.env`.
+ */
+export function withWorkerEnvironment<T>(environment: Record<string, string | undefined>, run: () => T): T {
+  return workerCall.run(environment, run)
+}
+
+/**
+ * Scopes a shell executor (`ctx.shell`, with DSH's `ShellExecutor.resolve(request)` seam) to add the worker environment
+ * to each execution spec resolved while a worker tool call is active. DSH preset mounts and the `standard` preset
+ * share one shell executor across their agents, so the override must come from the call, not from the executor:
+ * calls outside `withWorkerEnvironment` resolve unchanged specs. The override is part of the spec before spawning,
+ * so background jobs promoted from the call keep it too.
+ * @returns true when `shell` exposes a callable `resolve` and is now scoped.
+ */
+export function scopeWorkerShell(shell: unknown): boolean {
+  if (typeof shell !== 'object' || shell === null) return false
+  const target = shell as { resolve?: unknown }
+  if (typeof target.resolve !== 'function') return false
+  if (scopedShells.has(target)) return true
+  const resolve = target.resolve as (this: unknown, request: unknown) => unknown
+  target.resolve = function (this: unknown, request: unknown): unknown {
+    const spec = resolve.call(this, request)
+    const environment = workerCall.getStore()
+    if (environment === undefined || typeof spec !== 'object' || spec === null) return spec
+    const current = (spec as { env?: Record<string, string | undefined> }).env ?? {}
+    // The worker's own values win over entries a plugin put on the request, so isolation cannot be displaced.
+    return { ...spec, env: { ...current, ...environment } }
+  }
+  scopedShells.add(target)
+  return true
 }
 
 /** True when a regular file starts with the dsh-superagent marker in its first two lines; a symbolic link, directory, or other non-regular file never counts as written by dsh-superagent. */
@@ -115,7 +165,11 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   ].join('\n') + '\n')
 }
 
-/** Applies environment overrides and prepends worker shims to `process.env.PATH`, returning a restore callback. */
+/**
+ * Legacy process-wide application of the worker environment, returning a restore callback. Newer DSH hosts bind the
+ * overlay to worker tool calls instead (see `withWorkerEnvironment` and `scopeWorkerShell`); this remains the fallback
+ * for hosts without a preset-scoped shell executor.
+ */
 export function applyEnvironment(variables: Record<string, string | undefined>, stateDir: string, path: string): () => void {
   const values = { ...variables, PATH: [workerBin(stateDir), path].join(delimiter) }
   const previous = Object.fromEntries(Object.keys(values).map(name => [name, process.env[name]]))
@@ -124,8 +178,12 @@ export function applyEnvironment(variables: Record<string, string | undefined>, 
   return () => { apply(previous) }
 }
 
-/** Spawns a command through the DSH subprocess runtime, which strips credential-shaped environment variables. */
-export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[], cwd: string, signal: AbortSignal, env?: Record<string, string>): Promise<string> {
+/**
+ * Spawns a command through the DSH subprocess runtime, which strips credential-shaped ambient variables. Worker
+ * commands pass `workerEnvironment(stateDir)` as `env`; its undefined entries tombstone ambient variables the scrub
+ * does not remove (such as `GIT_CONFIG_COUNT`).
+ */
+export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[], cwd: string, signal: AbortSignal, env?: Record<string, string | undefined>): Promise<string> {
   const handle = subprocess.spawn({ argv, cwd, graceMs: 2000, signal, ...env ? { env } : {}, stdio: { stdin: 'ignore', stdout: { maxBytes: 1 << 20 }, stderr: { maxBytes: 1 << 16 } } })
   const { exitCode } = await handle.done
   const read = (reader: SubprocessOutputReader | undefined): string => reader?.readFrom(0).text ?? ''
@@ -138,7 +196,8 @@ export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[],
 export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 'stateDir'>, subprocess: SubprocessRuntime, signal: AbortSignal): Promise<void> {
   const { github, stateDir } = deployment
   // `-z` separates fields with NUL and never quotes paths.
-  const helpers = (await runAsWorker(subprocess, ['git', 'config', '-z', '--show-origin', '--get-all', 'credential.https://github.com.helper'], stateDir, AbortSignal.any([signal, AbortSignal.timeout(60_000)])).catch(() => '')).split('\0')
+  const helpers = (await runAsWorker(subprocess, ['git', 'config', '-z', '--show-origin', '--get-all', 'credential.https://github.com.helper'], stateDir,
+    AbortSignal.any([signal, AbortSignal.timeout(60_000)]), workerEnvironment(stateDir)).catch(() => '')).split('\0')
   if (helpers.join('\0') !== [`file:${workerGitConfig(stateDir)}`, credentialHelper(github.cli), ''].join('\0')) throw new SetupError('gitTooOld')
 }
 
@@ -146,10 +205,10 @@ export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 
  * Verifies that a ticket directory's local or worktree git config defines no custom `credential.*` or `http.*extraheader`
  * keys, which the agent's git would read from the repository's own config and act on.
  */
-export async function verifyDirectory(directory: string, subprocess: SubprocessRuntime, signal: AbortSignal): Promise<void> {
+export async function verifyDirectory(directory: string, subprocess: SubprocessRuntime, signal: AbortSignal, stateDir: string): Promise<void> {
   const keys = ['git', 'config', '-z', '--show-scope', '--get-regexp', '^(credential\\..*|http\\..*extraheader)$']
   // `git config --get-regexp` exits with code 1 when no keys match.
-  const output = await runAsWorker(subprocess, keys, directory, AbortSignal.any([signal, AbortSignal.timeout(60_000)]))
+  const output = await runAsWorker(subprocess, keys, directory, AbortSignal.any([signal, AbortSignal.timeout(60_000)]), workerEnvironment(stateDir))
     .catch((error: unknown) => { if (error instanceof CliError && error.exitCode === 1) return ''; throw error })
   const scoped = output.split('\0')
   const local = scoped.flatMap((scope, index) => index % 2 === 0 && (scope === 'local' || scope === 'worktree') ? [scoped[index + 1]!.split('\n')[0]!] : [])

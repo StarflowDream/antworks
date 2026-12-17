@@ -238,9 +238,21 @@ export async function startRuntime(seed?: (store: Store) => void) {
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
+  // A preset-scoped shell executor per Agent, as DSH 0.3.0-rc.3 exposes through ctx.agentPresets.serviceFor;
+  // runtime.spec.ts uses the same shape to assert the worker overlay lands on worker shells, never on the host.
+  const shells = new Map<string, { resolve: (request: Record<string, unknown>) => Record<string, unknown> }>()
+  const shellOf = (agent: { id: string }) => {
+    let shell = shells.get(agent.id)
+    if (!shell) {
+      shell = { resolve: request => ({ ...request, workdir: request.workdir ?? directory, timeoutMs: 1000, onExpiry: request.onExpiry ?? 'kill', stdoutMaxBytes: 1000 }) }
+      shells.set(agent.id, shell)
+    }
+    return shell
+  }
+  const agentPresets = { serviceFor: (agent: { id: string }, name: string) => name === 'shell' ? shellOf(agent) : undefined }
   const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
     sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer,
-    jobs: jobs.service, subagents: subagents.service }
+    jobs: jobs.service, subagents: subagents.service, agentPresets }
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT, BOT]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })

@@ -3,7 +3,7 @@ import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
@@ -56,6 +56,13 @@ async function api(method: string, path: string): Promise<{ status: number; body
   return { status, body: JSON.parse(text) }
 }
 let agents: Map<string, { id: string; status: string; inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }; cancel: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }>
+type FakeShell = { resolve: (request: Record<string, unknown>) => Record<string, unknown>; requests: Record<string, unknown>[] }
+/** The preset-scoped shell executor ctx.agentPresets.serviceFor returns for each Session in this fixture. */
+let shells: Map<string, FakeShell>
+/** Dispatch a tool call through the runtime's `tools/execute` waterfall and report the spec the call's shell resolves. */
+const dispatchThrough = (ctx: unknown, agent: unknown, shell: FakeShell) => (ctx as { waterfall(...args: unknown[]): Promise<{ env?: Record<string, string | undefined> }> })
+  .waterfall('tools/execute', { name: 'pwsh', arguments: { command: 'git status' }, agent, signal: new AbortController().signal },
+    async () => shell.resolve({ command: 'git status' }))
 const runTool = async (sessionId: string, name: string, args: unknown) => {
   const tool = tools.get(sessionId)?.get(name)
   if (!tool) throw new Error(`Tool ${name} is not registered for ${sessionId}`)
@@ -204,7 +211,18 @@ beforeEach(async () => {
     inspect: vi.fn(async () => ({ events: [] })),
   }
   jobs = jobRegistry()
-  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
+  shells = new Map()
+  const shellOf = (id: string): FakeShell => {
+    let shell = shells.get(id)
+    if (!shell) {
+      const requests: Record<string, unknown>[] = []
+      shell = { requests, resolve: request => { requests.push(request); return { ...request, workdir: request.workdir ?? directory, timeoutMs: 1000,
+        onExpiry: request.onExpiry ?? 'kill', stdoutMaxBytes: 1000, sandboxPolicy: undefined } } }
+      shells.set(id, shell)
+    }
+    return shell
+  }
+  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service, agentPresets: { serviceFor: (agent: { id: string }, name: string) => name === 'shell' ? shellOf(agent.id) : undefined } }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
@@ -855,6 +873,9 @@ it('reports each setup problem where the operator fixes it, and checks the agent
   expect(check[0]).toBe('env')
   expect(check[1]!.startsWith('PATH=')).toBe(true)
   expect(check[1]!.slice('PATH='.length).split(':')).not.toContain(join(directory, 'worker-bin'))
+  const probe = subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[]; env?: Record<string, string> }).filter(spec => spec.argv.includes(AGENT())).at(-1)!
+  expect(probe.env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' })
+  expect(probe.env!.PATH?.split(delimiter)[0]).toBe(join(directory, 'worker-bin'))
   const valid = { ...answers }
   // git older than 2.32 ignores GIT_CONFIG_GLOBAL and reads the operator's configuration.
   answers = { ...valid, [HELPERS]: 'file:/home/me/.gitconfig\0!gh auth git-credential\0' }
@@ -955,7 +976,8 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   expect(runtime.store.settings().paused).toBe(false)
 })
 
-it('runs setup again while the Feishu bot check failed, and restores the process environment when git fails its check', async () => {
+it('runs setup again while the Feishu bot check failed, and leaves the host process environment as it was when git fails its check', async () => {
+  const hostBefore = { ...process.env }
   answers[`${BOT()} config strict-mode`] = 'strict-mode: off (source: profile)'
   const next = await restart()
   await next.ready
@@ -967,11 +989,13 @@ it('runs setup again while the Feishu bot check failed, and restores the process
   const broken = await restart()
   await broken.ready
   expect(broken.setupProblem).toMatchObject({ place: 'deployment', code: 'gitTooOld' })
-  expect(process.env.GIT_CONFIG_GLOBAL).toBeUndefined()
-  expect(process.env.PATH?.split(':')).not.toContain(join(directory, 'worker-bin'))
+  expect(process.env).toEqual(hostBefore)
+  expect(process.env.GIT_CONFIG_GLOBAL).toBe(hostBefore.GIT_CONFIG_GLOBAL)
+  expect(process.env.PATH?.split(delimiter)).not.toContain(join(directory, 'worker-bin'))
 })
 
-it('writes worker shims and the agent environment from the configuration only, and restores the environment on stop', async () => {
+it('writes worker shims and git config from the configuration only, keeps them off the host process environment, and binds them to worker shells only', async () => {
+  const hostBefore = { ...process.env }
   const bin = join(directory, 'worker-bin')
   expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli'])
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain(`exec '${BOT()}'`)
@@ -985,12 +1009,78 @@ it('writes worker shims and the agent environment from the configuration only, a
   // Windows 的 gitconfig 会把路径里的反斜杠再转义一层（C:\\Temp\\...）；比较前归一化，macOS/Linux 无影响。
   const gitCfgText = readFileSync(workerGitConfig(directory), 'utf8').replace(/\\\\/g, '\\')
   expect(gitCfgText).toContain(`[credential "https://github.com"]\n\thelper = "${credentialHelper(AGENT())}"`)
-  expect(process.env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_CONFIG_NOSYSTEM: '1' })
-  expect(process.env.GIT_AUTHOR_NAME).toBeUndefined()
-  expect(process.env.PATH?.split(process.platform === 'win32' ? ';' : ':')[0]).toBe(bin)
+  // Setup itself, and the worker's Session, never write the overlay into the shared host process environment.
+  expect(process.env).toEqual(hostBefore)
+  expect(process.env.GIT_CONFIG_GLOBAL).toBe(hostBefore.GIT_CONFIG_GLOBAL)
+  expect(process.env.PATH?.split(delimiter)).not.toContain(bin)
+  // Re-enable Feishu and create a worker, as the normal deployment does.
+  const live = await restart()
+  await live.ready
+  live.sources.register(feishuKind); live.sources.register(githubKind)
+  live.store.saveSettings({ ...live.store.settings(), sources: { ...live.store.settings().sources,
+    feishu: { enabled: true, config: { cli: BOT(), chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } } } })
+  const { sessionId } = await acceptedTicket()
+  expect(process.env).toEqual(hostBefore)
+  // Only the worker's preset shell executor received the overlay; the orchestrator's shell resolves host specs.
+  expect(shells.get(sessionId)!.requests).toEqual([])
+  const liveCtx = (live as unknown as { ctx: Context }).ctx
+  const workerSpec = await dispatchThrough(liveCtx, agents.get(sessionId), shells.get(sessionId)!)
+  expect(workerSpec.env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_CONFIG_NOSYSTEM: '1', GIT_ASKPASS: '', GIT_TERMINAL_PROMPT: '0' })
+  expect(workerSpec.env!.PATH?.split(delimiter)[0]).toBe(bin)
+  expect(workerSpec.env!.GIT_AUTHOR_NAME).toBeUndefined()
+  expect(workerSpec.env!.GIT_CONFIG_COUNT).toBeUndefined()
+  expect(Object.hasOwn(workerSpec.env!, 'GIT_CONFIG_COUNT')).toBe(true)
+  // A tool call by the orchestrator goes through the same waterfall but resolves a host spec without the overlay.
+  expect(shells.has(live.masterId)).toBe(false)
+  const hostShell = (services.agentPresets as { serviceFor: (agent: unknown, name: string) => FakeShell }).serviceFor({ id: live.masterId }, 'shell')
+  const hostSpec = await dispatchThrough(liveCtx, agents.get(live.masterId), hostShell)
+  expect(hostSpec.env).toBeUndefined()
+  await live.stop()
+  expect(process.env).toEqual(hostBefore)
+  expect(process.env.GIT_CONFIG_GLOBAL).toBe(hostBefore.GIT_CONFIG_GLOBAL)
+  expect(process.env.PATH?.split(delimiter)).not.toContain(bin)
+})
+
+it('falls back to the legacy process-wide worker environment on a host without preset-scoped shell executors, and restores it on stop', async () => {
+  const hostBefore = { ...process.env }
+  delete (services.agentPresets as { serviceFor?: unknown }).serviceFor
+  const next = await restart()
+  await next.ready
+  next.sources.register(feishuKind); next.sources.register(githubKind)
+  expect(process.env).toEqual(hostBefore)
+  const { sessionId } = await acceptedTicket()
+  expect(sessionId).toBeTruthy()
+  // Without ctx.agentPresets.serviceFor, the first worker binds the old process-wide environment so worker shells stay isolated.
+  expect(process.env.GIT_CONFIG_GLOBAL).toBe(workerGitConfig(directory))
+  expect(process.env.GIT_CONFIG_NOSYSTEM).toBe('1')
+  expect(process.env.PATH?.split(delimiter)[0]).toBe(join(directory, 'worker-bin'))
   await next.stop()
-  expect(process.env.GIT_CONFIG_GLOBAL).toBeUndefined()
-  expect(process.env.PATH?.split(':')).not.toContain(bin)
+  expect(process.env).toEqual(hostBefore)
+})
+
+it('binds the worker environment to a worker\'s subagent shell as well, while an unrelated Session\'s call stays a host spec', async () => {
+  const hostBefore = { ...process.env }
+  const next = await restart()
+  await next.ready
+  next.sources.register(feishuKind); next.sources.register(githubKind)
+  const { sessionId } = await acceptedTicket()
+  const liveCtx = (next as unknown as { ctx: Context }).ctx
+  // DSH creates the subagent under the standard preset with the worker Session as its parent.
+  await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-1' })
+  const child = agents.get('child-1')! as unknown as { session: { header: { parentSession?: string } } }
+  child.session.header = { parentSession: sessionId }
+  await liveCtx.parallel('agent/created', { agent: child } as never)
+  const childSpec = await dispatchThrough(liveCtx, child, shells.get('child-1')!)
+  expect(childSpec.env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_CONFIG_NOSYSTEM: '1' })
+  expect(childSpec.env!.PATH?.split(delimiter)[0]).toBe(join(directory, 'worker-bin'))
+  // A standard-preset Session that is not below a worker is not decorated and gets no overlay.
+  await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'someone-else' })
+  const other = agents.get('someone-else')!
+  const otherSpec = await dispatchThrough(liveCtx, other, (services.agentPresets as { serviceFor: (agent: unknown, name: string) => FakeShell }).serviceFor(other, 'shell'))
+  expect(otherSpec.env).toBeUndefined()
+  expect(process.env).toEqual(hostBefore)
+  await next.stop()
+  expect(process.env).toEqual(hostBefore)
 })
 
 it('waits for setup when the shim directory holds a file dsh-superagent did not write, and leaves the file alone', async () => {
@@ -1085,7 +1175,8 @@ it('runs the prepare command once for a new ticket, under the execution root wit
   prepare('git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "agent/$DSH_SUPERAGENT_NAME"')
   const { ticket } = await acceptedTicket()
   expect(runs()).toEqual([expect.objectContaining({ argv: ['sh', '-c', 'git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "agent/$DSH_SUPERAGENT_NAME"'], cwd: join(directory, 'work'),
-    env: expect.objectContaining({ DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_FEISHU_CHAT: CHAT }) })])
+    env: expect.objectContaining({ DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_FEISHU_CHAT: CHAT,
+      GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_CONFIG_NOSYSTEM: '1' }) })])
   // A retry reuses the prepared directory.
   await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'offline' })
   await runtime.engine.retryTicket(ticket.id)

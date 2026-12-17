@@ -2,7 +2,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { UserError } from '../core/index.ts'
 import { SETUP_FIELDS, resolveDeployment, resolveFeishuBot, workerProbe, type Deployment, type Machine } from '../deployment.ts'
-import { agentVariables, applyEnvironment, verifyEnvironment, withoutDirectory, workerBin, writeEnvironment } from '../infra/environment.ts'
+import { agentVariables, applyEnvironment, scopeWorkerShell, verifyEnvironment, withoutDirectory, workerBin, workerEnvironment as workerEnvironmentOf, writeEnvironment }
+  from '../infra/environment.ts'
 import type { Settings, SettingsBlock } from '../policy.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 
@@ -30,12 +31,15 @@ export class Setup {
   /** Environment variables pointing agent subprocesses at the isolated git config and command shims. */
   private readonly variables: Record<string, string | undefined>
   private restoreEnvironment?: () => void
+  private warnedUnscopedShell = false
   constructor(private readonly host: SetupHost) {
     this.path = withoutDirectory(process.env.PATH ?? '', workerBin(host.machine.stateDir))
     this.variables = agentVariables(host.machine.stateDir)
   }
   /** Host command environment with agent git variables applied and the worker shim directory excluded from PATH. */
   get commandEnvironment(): Record<string, string | undefined> { return { ...this.variables, PATH: this.path } }
+  /** Environment overrides worker shells and antworks' own worker command subprocesses run with. */
+  get workerEnvironment(): Record<string, string | undefined> { return workerEnvironmentOf(this.host.machine.stateDir, this.path) }
   get deployment(): Deployment {
     if (!this.resolved) throw new Error(`dsh-superagent is waiting for setup: ${this.problem?.detail ?? 'setup has not run'}`)
     return this.resolved
@@ -67,6 +71,27 @@ export class Setup {
   async blockCommands(blocked: readonly string[]): Promise<void> {
     if (this.resolved) await writeEnvironment(this.resolved, blocked)
   }
+  /**
+   * Binds the worker environment to `agent`'s preset-scoped shell executor on DSH hosts that expose
+   * `agentPresets.serviceFor` (0.3.0-rc.3 and later): each spec that worker's shell resolves during a worker tool
+   * call carries the overlay, and `process.env` stays untouched. Hosts without that seam, by contrast, receive the
+   * legacy process-wide environment here so workers still run isolated; `restore()` reverts it on stop.
+   * @returns whether the worker environment was bound to a preset-scoped shell executor.
+   */
+  bindWorkerEnvironment(agent: unknown): boolean {
+    const presets = (this.host.context as unknown as { get(name: string): unknown }).get('agentPresets') as
+      { serviceFor?: (agent: unknown, name: string) => unknown } | undefined
+    if (presets === undefined || typeof presets.serviceFor !== 'function') {
+      this.applyLegacyEnvironment()
+      return false
+    }
+    if (scopeWorkerShell(presets.serviceFor(agent, 'shell'))) return true
+    if (!this.warnedUnscopedShell) {
+      this.warnedUnscopedShell = true
+      this.host.context.logger.warn('dsh-superagent could not find the preset-scoped shell executor; worker commands keep the host environment')
+    }
+    return false
+  }
   restore(): void { this.restoreEnvironment?.(); this.restoreEnvironment = undefined }
   /** Probes CLIs the way worker shells run them, using `stateDir` as `cwd` since it exists even before the repository clone is valid. */
   private probe() {
@@ -90,11 +115,15 @@ export class Setup {
       throw new SetupError('environmentFailed', { output: error instanceof Error ? error.message : String(error) })
     }
     await writeEnvironment(resolved, settings.executor.blockedCommands).catch(machineProblem)
-    this.restoreEnvironment = applyEnvironment(this.variables, machine.stateDir, this.path)
     await verifyEnvironment(resolved, context.subprocess, lifetime).catch((error: unknown) => {
       this.restore()
       machineProblem(error)
     })
     return resolved
+  }
+  /** Applies the legacy process-wide worker environment once, for hosts without a preset-scoped shell executor. */
+  private applyLegacyEnvironment(): void {
+    if (this.restoreEnvironment) return
+    this.restoreEnvironment = applyEnvironment(this.variables, this.host.machine.stateDir, this.path)
   }
 }

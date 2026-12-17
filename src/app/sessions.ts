@@ -8,6 +8,7 @@ import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
+import { withWorkerEnvironment } from '../infra/environment.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
@@ -35,6 +36,10 @@ export interface SessionsHost {
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
+  /** Environment overrides worker shell commands run with, applied only while a worker-tree tool call dispatches. */
+  workerEnvironment(): Record<string, string | undefined>
+  /** Binds the worker environment to `agent`'s preset-scoped shell executor; false when the host has none. */
+  bindWorkerEnvironment(agent: Agent): boolean
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
 }
@@ -190,6 +195,14 @@ export class Sessions {
     ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
+    // DSH's model-facing shell tools do not accept ordinary environment entries, but a worker's tool call runs
+    // inside this waterfall. Mark worker-tree calls so the shell executors bound in `decorate`/`limitSubagent`
+    // add the worker overlay to their resolved specs; other agents' calls keep the host environment.
+    ctx.on('tools/execute', (exec, next) => {
+      const agent = exec.agent
+      if (agent === undefined || this.workerTicketOf(agent) === undefined) return next()
+      return withWorkerEnvironment(this.host.workerEnvironment(), next)
+    })
   }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', options: { preserveExisting?: boolean } = {}): Promise<Agent> {
@@ -318,6 +331,7 @@ export class Sessions {
     const orchestrator = agent.id === host.orchestratorSessionId
     const ticket = orchestrator ? undefined : this.ticketOf(agent)
     if (!orchestrator && !ticket) { this.limitSubagent(agent); return }
+    if (ticket) this.host.bindWorkerEnvironment(agent)
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
@@ -391,14 +405,28 @@ export class Sessions {
    * it is.
    */
   private limitSubagent(agent: Agent): void {
-    let parent = agent.session.header.parentSession
-    // Up the subagents' parents to the worker, which are loaded while their subagents run.
+    const ticketId = this.workerTicketOf(agent)
+    if (ticketId === undefined) return
+    // A worker's subagent may run under DSH's `standard` preset rather than the worker preset. Binding the
+    // environment there wraps that preset's shared shell executor, which only applies the overlay while this
+    // worker-tree tool call is active, so other Sessions using `standard` keep the host environment.
+    this.host.bindWorkerEnvironment(agent)
+    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
+  }
+  /**
+   * The ticket id when `agent` is a worker Session or a subagent below one (up to eight levels, while they are
+   * loaded); undefined for the orchestrator, an unrelated Session, or a worker whose ticket is gone.
+   */
+  private workerTicketOf(agent: Agent): string | undefined {
+    const own = ticketOfSession(agent.id)
+    if (own !== undefined) return this.host.store.tickets.get(own) ? own : undefined
+    // Up the subagents' parents to the worker, which are loaded while their subagents run (at most eight levels).
+    let parent: string | undefined = agent.session.header.parentSession
     for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
-      parent = this.ctx.agents.get(parent)?.session.header.parentSession
+      parent = this.ctx.agents.get(parent as SessionId)?.session.header.parentSession
     }
     const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
-    if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
+    return ticketId !== undefined && this.host.store.tickets.get(ticketId) ? ticketId : undefined
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {

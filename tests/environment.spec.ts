@@ -5,7 +5,7 @@ import { delimiter, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
+import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, scopeWorkerShell, verifyDirectory, verifyEnvironment, withWorkerEnvironment, withoutDirectory, workerBin, workerEnvironment, workerGitConfig, writeEnvironment }
   from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
@@ -124,6 +124,86 @@ it('removes every spelling of a directory from PATH and keeps the other entries'
   expect(withoutDirectory(path, bin)).toBe(['/usr/bin', 'node_modules/.bin'].join(delimiter))
 })
 
+describe('worker environment scope', () => {
+  it('builds one explicit worker overlay and leaves the host process environment untouched', () => {
+    const saved = Object.fromEntries(['GH_TOKEN', 'GITHUB_TOKEN', 'GIT_CONFIG_COUNT', 'GIT_AUTHOR_NAME', 'GIT_CONFIG_GLOBAL'].map(name => [name, process.env[name]]))
+    try {
+      process.env.GH_TOKEN = 'operator-token'
+      process.env.GITHUB_TOKEN = 'operator-token'
+      process.env.GIT_CONFIG_COUNT = '1'
+      process.env.GIT_AUTHOR_NAME = 'Operator'
+      const before = { ...process.env }
+      const env = workerEnvironment(dir, ['/usr/bin', workerBin(dir), '/bin'].join(delimiter))
+      expect(process.env).toEqual(before)
+      // The shim directory is moved to the front once, not duplicated, and the host's PATH entries stay in order.
+      expect(env.PATH).toBe([workerBin(dir), '/usr/bin', '/bin'].join(delimiter))
+      expect(env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(dir), GIT_CONFIG_NOSYSTEM: '1', GIT_ASKPASS: '', GIT_TERMINAL_PROMPT: '0' })
+      expect(env.SSH_ASKPASS).toBeUndefined()
+      expect(env.GIT_AUTHOR_NAME).toBeUndefined()
+      expect(env.GIT_CONFIG_COUNT).toBeUndefined()
+      // Tombstones must reach a spawn's explicit env: DSH's scrub removes tokens, not GIT_CONFIG_COUNT or identity.
+      expect(Object.hasOwn(env, 'GH_TOKEN')).toBe(true)
+      expect(Object.hasOwn(env, 'GITHUB_TOKEN')).toBe(true)
+      expect(Object.hasOwn(env, 'GIT_CONFIG_COUNT')).toBe(true)
+      expect(Object.hasOwn(env, 'GIT_AUTHOR_NAME')).toBe(true)
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    }
+  })
+
+  it('adds the overlay only to specs resolved during a worker tool call, including shared executors and async gaps', async () => {
+    const resolve = vi.fn((request: Record<string, unknown>) => ({ command: request.command, workdir: '/work', timeoutMs: 1000, onExpiry: 'none' as const, stdoutMaxBytes: 64,
+      ...request.env ? { env: { ...(request.env as Record<string, string>) } } : {} }))
+    const shell = { resolve }
+    expect(scopeWorkerShell(shell)).toBe(true)
+    expect(scopeWorkerShell(shell)).toBe(true)
+    expect(scopeWorkerShell(undefined)).toBe(false)
+    expect(scopeWorkerShell({})).toBe(false)
+    expect(resolve).toHaveBeenCalledTimes(0)
+    const overlay = workerEnvironment(dir, ['/usr/bin', '/bin'].join(delimiter))
+    const before = { ...process.env }
+    // A worker call that yields before resolving still gets the overlay; a host call beside it does not.
+    const worker = withWorkerEnvironment(overlay, async () => {
+      await Promise.resolve()
+      return shell.resolve({ command: 'worker', env: { EXISTING: 'kept', GIT_CONFIG_GLOBAL: 'from-request' } })
+    })
+    const host = shell.resolve({ command: 'host' })
+    const spec = await worker
+    expect(host.env).toBeUndefined()
+    expect(spec.env).toMatchObject({ EXISTING: 'kept', GIT_CONFIG_GLOBAL: workerGitConfig(dir), GIT_CONFIG_NOSYSTEM: '1',
+      PATH: [workerBin(dir), '/usr/bin', '/bin'].join(delimiter) })
+    expect(spec.env!.GIT_CONFIG_GLOBAL).toBe(workerGitConfig(dir))
+    expect(spec.env!.GIT_CONFIG_COUNT).toBeUndefined()
+    expect(Object.hasOwn(spec.env!, 'GIT_CONFIG_COUNT')).toBe(true)
+    expect(spec.env!.SSH_ASKPASS).toBeUndefined()
+    expect(process.env).toEqual(before)
+    // Once the worker call has settled, the same shared executor resolves host specs again.
+    expect(shell.resolve({ command: 'after' }).env).toBeUndefined()
+  })
+
+  it('passes the worker overlay explicitly to git checks instead of reading it from process.env', async () => {
+    const deployment = testDeployment({ stateDir: dir })
+    await writeEnvironment(deployment, [])
+    const seen: NodeJS.ProcessEnv[] = []
+    const capture = { spawn: (spec: { env?: NodeJS.ProcessEnv }) => {
+      seen.push(spec.env ?? {})
+      const text = `file:${workerGitConfig(dir)}\0${credentialHelper(deployment.github.cli)}\0`
+      const reader = { readFrom: () => ({ text, nextOffset: text.length, lossy: false }) }
+      return { done: Promise.resolve({ exitCode: 0, signal: null }), collected: { stdout: reader, stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) } } }
+    } } as unknown as SubprocessRuntime
+    await verifyEnvironment(deployment, capture, new AbortController().signal)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(dir), GIT_CONFIG_NOSYSTEM: '1', GIT_ASKPASS: '', GIT_TERMINAL_PROMPT: '0',
+      PATH: expect.stringContaining(workerBin(dir)) })
+    expect(Object.hasOwn(seen[0]!, 'GIT_CONFIG_COUNT')).toBe(true)
+    expect(seen[0]!.GIT_CONFIG_COUNT).toBeUndefined()
+    expect(Object.hasOwn(seen[0]!, 'GH_TOKEN')).toBe(true)
+  })
+})
+
 /** Minimal SubprocessRuntime backed by child_process.spawn with an isolated global git config. */
 const subprocess = (config: string): SubprocessRuntime => ({
   spawn: ({ argv, cwd }: { argv: readonly string[]; cwd: string }) => {
@@ -140,7 +220,7 @@ describe('ticket directory check', () => {
   const signal = new AbortController().signal
   const env = () => gitEnv({ GIT_CONFIG_GLOBAL: join(dir, 'global'), GIT_CONFIG_NOSYSTEM: '1' })
   const git = (...args: string[]) => exec('git', args, { cwd: dir, env: env() })
-  const check = (directory: string) => verifyDirectory(join(dir, directory), subprocess(join(dir, 'global')), signal)
+  const check = (directory: string) => verifyDirectory(join(dir, directory), subprocess(join(dir, 'global')), signal, dir)
   beforeEach(() => { writeFileSync(join(dir, 'global'), '[credential]\n\thelper = global-helper\n') })
   it('passes a directory whose repository adds no credentials, and one outside any repository', async () => {
     await git('init', '-q', 'repo')
@@ -180,7 +260,7 @@ describe('the repository the host\'s environment names', () => {
       // What the tests do: a repository of their own, checked as a ticket directory.
       await exec('git', ['init', '-q', 'repo'], { cwd: dir, env: gitEnv({ GIT_CONFIG_GLOBAL: join(dir, 'global'), GIT_CONFIG_NOSYSTEM: '1' }) })
       writeFileSync(join(dir, 'global'), '')
-      await expect(verifyDirectory(join(dir, 'repo'), subprocess(join(dir, 'global')), new AbortController().signal)).resolves.toBeUndefined()
+      await expect(verifyDirectory(join(dir, 'repo'), subprocess(join(dir, 'global')), new AbortController().signal, dir)).resolves.toBeUndefined()
       expect(readdirSync(join(dir, 'repo'))).toContain('.git')
       expect(config()).toBe(before)
       // The worker environment, which workers' shells and the host's own commands get, names no repository.

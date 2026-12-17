@@ -162,6 +162,8 @@ function makeSessions(ctx: Context, agents: Map<string, FakeAgent>): Sessions {
     lifetime: new AbortController().signal,
     closing: () => false,
     environment: () => [],
+    workerEnvironment: () => ({}),
+    bindWorkerEnvironment: vi.fn(() => true),
     tools: () => [],
   } as unknown as SessionsHost
   void agents

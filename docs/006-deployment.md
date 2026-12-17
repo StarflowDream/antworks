@@ -217,14 +217,20 @@ curl -s -X PUT -H 'x-orchestrator-request: 1' -H 'content-type: application/json
 
 Setup uses the DeepSeek Harness subprocess service, as worker shells do. It removes environment variables whose names contain KEY, PASSWORD, SECRET or TOKEN.
 
-Setup verifies the GitHub repository and the agent's push access, writes the worker environment, and checks that git uses only the agent credentials for github.com. A Feishu setup failure disables only the Feishu Source.
+Setup verifies the GitHub repository and the agent's push access, writes the worker shims and git configuration, and checks that git uses only the agent credentials for github.com. A Feishu setup failure disables only the Feishu Source.
 
-The process environment that setup writes:
+The worker environment is an overlay carried by worker commands; on DeepSeek Harness 0.3.0-rc.3 and later it is not written into the shared host `process.env`:
 
-- **Command shims** in `<stateDir>/worker-bin`, first on `PATH`: `gh` runs the agent's CLI; `lark-cli` runs the bot's CLI; blocked commands fail. A shim removes its own directory from `PATH` before it runs its target.
+- **Command shims** in `<stateDir>/worker-bin`, first on the worker's `PATH`: `gh` runs the agent's CLI; `lark-cli` runs the bot's CLI; blocked commands fail. A shim removes its own directory from `PATH` before it runs its target.
 - **git configuration** in `<stateDir>/worker-gitconfig`: replaces the operator's global and system git configuration. It selects the agent CLI as the github.com credential helper, rewrites GitHub SSH addresses to HTTPS and defines Git LFS filters. Personal git settings such as an HTTP proxy do not apply. No commit identity is set here, git never prompts for credentials, and `GH_TOKEN` and `GITHUB_TOKEN` are removed.
+- **Worker Sessions**: worker Agents use the bundle's `dsh-superagent-worker` preset, whose shell is an isolated `ctx.shell` executor. Setup gets that executor through `ctx.agentPresets.serviceFor(agent, 'shell')` and wraps its `resolve(request)` method. While a tool call dispatched by a worker (or by a subagent below one) runs through DSH's `tools/execute` waterfall, the resolved `ShellExecSpec.env` carries the overlay; the environment is therefore baked into the execution spec before spawning, including background jobs promoted from that call. Subagents of workers run under DSH's `standard` preset by default; that preset's shared shell executor gets the same wrapper, but adds the overlay only inside a worker-descendant tool call. The host's own Sessions and unrelated DSH agents keep the operator's environment.
+- **Antworks' own worker commands**: setup probes, the credential-configuration check, the Ticket directory check and the `prepare` command receive the overlay as the subprocess spawn environment.
+
+On DSH versions without `agentPresets.serviceFor`, Setup falls back to applying the same overlay process-wide when the first worker Session is created, and restores the previous `process.env` values when the plugin stops. Those versions share the host environment for the lifetime of the runtime, as before.
 
 A file in `worker-bin` or `worker-gitconfig` that dsh-superagent did not write stops setup. A Ticket directory inside a git repository whose own configuration adds credentials fails the Ticket.
+
+The overlay covers processes started through a worker's DSH shell tools and the antworks worker commands above. It is not an OS-level security boundary: a worker can still run a program by absolute path or clear its environment. Other DSH capabilities that spawn processes without the preset's shell executor (for example terminal sessions, MCP servers or other plugins) inherit the host environment minus the credential-shaped names DSH strips from every subprocess. `GH_TOKEN` and `GITHUB_TOKEN` are removed by that subprocess scrub in any case.
 
 ## Try it
 

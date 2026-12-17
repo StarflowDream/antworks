@@ -79,6 +79,8 @@ Workers reach GitHub through the agent account's `gh` and Feishu through the bot
 
 These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path.
 
+Workers and their subagents run with an explicit environment overlay: the `worker-bin` shims first on `PATH`, the isolated git configuration, and no ambient GitHub token, operator git identity or environment git configuration. On DeepSeek Harness 0.3.0-rc.3 and later the overlay is attached to worker Session shell calls and to antworks' worker command subprocesses instead of changing the host process environment; older hosts fall back to the process-wide environment described under Setup checks in the deployment guide. The overlay is a default, not an OS-level boundary.
+
 ## Merging
 
 Auto-merge is governed by the **Delivery requirements** prompt. The host has no merge-specific decision logic.
