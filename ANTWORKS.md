@@ -15,7 +15,7 @@
    - 路径不写死：`ANTWORKS_BILI_VIDEOS`（默认 `~/.dsh/antworks/videos.json`）、`ANTWORKS_BILI_CREDENTIAL`（默认 `~/.dsh/antworks/bili_credential.json`）。
 3. **B站出站通道**（2026-12-17 补）：`src/sources/bili-api.ts` 是两个 B站源共用的凭据/Cookie 与 WBI 签名（`wbiMixinKey`、`signWbiQuery`、短缓存 nav 密钥）；`src/sources/bili-dm.ts` 的 Trigger 带 channel（`thread=bili-dm:<uid>`），`kind.channel.send` 以 WBI（`w_rid`+`wts`）、`csrf=bili_jct` 发纯文本私信到 `/web_im/v1/web_im/send_msg`，`link` 返回 B站私信 UID 标签。两个源的失败策略一致：412/非 JSON/业务 `code!=0`/目标非法等终态失败抛可读 `BiliOutboundError` 后由 channel 转成 `'gone'`，outbox 结算为 `dropped/channelGone` 并**停止重试**（代价：消息不会自动重发，回执不保留错误文本，只留宿主日志 `console.warn`）；仅超时/网络异常抛给 outbox 按 5s→…→300s 退避。B站接口无幂等键，已成功但响应丢失后的重试可能重复；未做真实外网发送验证。
 4. **`ops/`**：watchdog / verifier 独立循环（从作者 `_scratch/superagent` 收进来的 4 个 `.mjs`，导入路径改成相对 `../src/...`；`verifier.mjs` 的声明白名单接受 `handoff.mjs --verify` 且工作区由 `ANTWORKS_VERIFY_WS` 指）。不含任何 `run-*.cmd/vbs` 个人路径包装。
-5. **B站回复口吻提示**（2026-12-17 补）：`prompts/replies.md` 末尾新增 `## Human voice on Bilibili comments and DMs` 英文规则节（orchestrator 与 worker 都注入 `runtime/replies`），要求像人回人、短而具体、口语第一人称，禁工作日志、旁白动作与套话；原回复协议段落不变。
+5. **B站回复口吻提示**（2026-12-17 补）：`prompts/replies.md` 末尾新增 `## Human voice on Bilibili comments and DMs` 英文规则节（orchestrator 与 worker 都注入 `runtime/replies`），要求像人回人、短而具体、口语第一人称，禁工作日志、旁白动作与套话；原回复协议段落不变。同节随后追加 `### Cadence: avoid the “鱼八股” pattern` 的 10 条英文节奏规则：去「鱼八股」是改骨架与节奏而非禁词表——别句句落判词或金句、别重复对称或三段排比、别默认「不是…而是…」骨架，别用定调句开场收尾或用短句拆行装主持人腔；允许普通连接、废话、模糊与停顿，句尾不硬甩总结，事实仍须精确。
 
 ## 依赖 / 构建
 
