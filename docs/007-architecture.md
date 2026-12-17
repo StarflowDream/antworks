@@ -416,6 +416,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/bili-comments.spec.ts` | The Bilibili comments Source: recent-video selection, top-level comment to Trigger mapping, first-poll seeding and cursor deduplication |
 | `tests/watchdog.spec.ts` | The read-only watchdog scan: overdue Evals, waiting questions, stale assignments, failed reports and the one-line summary |
 | `tests/master-session.spec.ts` | `pickMasterSessionId`: precedence of config, environment, stored and fallback ids, whether an existing window is adopted, and rejection of the front window as dispatcher |
+| `tests/session-origin.spec.ts` | Hidden orchestrator and worker Sessions: creation through `ctx.agents.create` with origin `side`, preset mount, workspace attach and live model options, resolvability for prompt delivery, fallback to `sessionController.create` on older hosts, and untouched existing Sessions |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |

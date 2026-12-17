@@ -61,6 +61,62 @@ declare module '@deepseek-ai/cordis' {
  */
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
+/**
+ * DSH 0.3.0-rc.3's lower-level Agent creation inputs this plugin composes for a managed Session. Its ordinary
+ * sessionController.create only creates an ordinary Session; `ctx.agents.create` takes the durable `side` origin the
+ * workspace browser hides (`sessionVisible`), while generic routing (resolveAgent/prompt) still accepts it.
+ */
+interface HiddenAgentCreateOptions {
+  sessionId: SessionId
+  agentOptions?: unknown
+  meta: { cwd: string; origin: 'side'; agentPreset: string }
+  setup: (agentCtx: Context) => Promise<void>
+}
+
+/** The rc.3 host services the ordinary creation path composes: ctx.agents.create, preset resolve/mount, workspace attach, host model default. */
+interface HiddenSessionComposer {
+  create(options: HiddenAgentCreateOptions): Promise<{ agent: Agent }>
+  attach(sessionId: SessionId): Promise<void> | void
+  resolvePreset(agentPreset: string): Promise<{ id: string }>
+  mountPreset(agentCtx: Context, id: string): Promise<unknown>
+  canonical(path: string): Promise<string>
+  agentOptions(): unknown
+}
+
+/**
+ * Returns the rc.3 creation composer when the host exposes its shape, else undefined so `ensure` falls back to the
+ * ordinary sessionController.create. `agentPresets.resolve/mount` is required: without it a Session would be created
+ * without its preset's tools and prompt.
+ */
+function hiddenSessionComposer(ctx: Context, workspace: unknown): HiddenSessionComposer | undefined {
+  const get = (name: string): unknown => (ctx as unknown as { get(name: string): unknown }).get(name)
+  const agents = ctx.agents as unknown as { create?: unknown }
+  const attach = (workspace as { attachSession?: unknown } | undefined)?.attachSession
+  const presets = get('agentPresets') as { resolve?: unknown; mount?: unknown } | undefined
+  if (typeof agents?.create !== 'function' || typeof attach !== 'function' || presets === undefined
+    || typeof presets.resolve !== 'function' || typeof presets.mount !== 'function') return undefined
+  const defaults = get('agentDefaultModel') as { currentSelection?: () => { provider?: string; model?: string; reasoningEffort?: unknown } } | undefined
+  return {
+    create: options => (agents.create as (options: HiddenAgentCreateOptions) => Promise<{ agent: Agent }>).call(agents, options),
+    attach: sessionId => (attach as (sessionId: SessionId) => Promise<void> | void).call(workspace, sessionId),
+    resolvePreset: agentPreset => (presets.resolve as (id: string) => Promise<{ id: string }>).call(presets, agentPreset),
+    mountPreset: (agentCtx, id) => (presets.mount as (agentCtx: Context, id: string) => Promise<unknown>).call(presets, agentCtx, id),
+    // The ordinary path canonicalizes through the host fs; keep the workspace's spelling when that service is absent.
+    canonical: async path => {
+      const fs = get('fs') as { resolve?: (path: string) => Promise<string>; processPath?: (path: string) => string } | undefined
+      if (typeof fs?.resolve !== 'function' || typeof fs?.processPath !== 'function') return path
+      try { return fs.processPath(await fs.resolve(path)) } catch { return path }
+    },
+    agentOptions: () => defaults !== undefined && typeof defaults.currentSelection === 'function'
+      ? {
+        // Live accessors, as the rc.3 controller passes them: a Session without a recorded selection follows the host default.
+        get provider() { return defaults.currentSelection!().provider },
+        get model() { return defaults.currentSelection!().model },
+        get reasoningEffort() { return defaults.currentSelection!().reasoningEffort },
+      }
+      : undefined,
+  }
+}
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
   + 'end the turn instead of waiting for them.'
@@ -143,8 +199,27 @@ export class Sessions {
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
+      const agentPreset = role === 'worker' ? WORKER_PRESET : ROUTER_PRESET
+      const hidden = hiddenSessionComposer(ctx, workspace)
+      if (hidden) {
+        // DSH 0.3.0-rc.3's sessionController.create has no origin request field; compose the same public lower-level
+        // creation (ctx.agents.create + the preset's resolve/mount + workspace attach) with `origin: 'side'`. The workspace
+        // browser's sessionVisible hides side Sessions, while sessionController.resolveAgent/prompt keep routing them.
+        // rc.3's controller also installs a presentation-only model-switch notice in setup (installModelSelection); its
+        // signature differs in older hosts and the live agentOptions + initializeRoleModel already route models, so it is omitted.
+        // Existing Sessions are never rewritten: their origin is durable and they stay ordinary (see docs/006-deployment.md).
+        const resolved = await hidden.resolvePreset(agentPreset)
+        await hidden.create({
+          sessionId: id as SessionId,
+          agentOptions: hidden.agentOptions(),
+          meta: { cwd: await hidden.canonical((workspace as { path?: string }).path ?? cwd), origin: 'side', agentPreset: resolved.id },
+          setup: async agentCtx => { await hidden.mountPreset(agentCtx, resolved.id) },
+        })
+        await hidden.attach(id as SessionId)
+      } else {
+        // A host without that creation shape keeps the previous ordinary path: the Session is visible, but it still works.
+        await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id, agentPreset })
+      }
       result = await ctx.sessionController.resolveAgent(id as SessionId)
       created = true
     }
