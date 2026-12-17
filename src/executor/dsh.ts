@@ -532,7 +532,8 @@ export class DshExecutor implements Executor {
         this.stopWork(ticket.id, 'dsh-superagent restarted', true)
         this.host.engine.assignmentInterrupted(ticket.id, running.id)
       }
-      else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
+      // Leave a ticket parked while it still waits on prerequisite tickets; Tickets.end starts its pending Assignment once they clear.
+      else if (latest?.state === 'pending' && !waitsForPerson(ticket) && !ticket.waitingOn?.length) this.start(ticket, latest)
     }
   }
   /** Runs background worker event handling and updates the `worker` health entry on failure or recovery. */

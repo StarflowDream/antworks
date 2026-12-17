@@ -1986,3 +1986,28 @@ it('refuses to adopt the front window as dispatcher when the environment or stor
   expect(runtime.frontBackWarning).toContain(front)
   expect(restricts.has(front)).toBe(false)
 })
+
+it('leaves a ticket waiting on its prerequisites pending across an executor resume, then starts it once they complete', async () => {
+  const first = await acceptedTicket()
+  const next = feishu('2', '@bot 依赖前置的后续')
+  await receive(next)
+  const result = await route({ kind: 'accept', trigger_id: next.id, title: '后续', worktree_name: 'dependent-work',
+    acknowledgement: '收到，等前置完成后做。', depends_on: [first.ticket.id] })
+  const secondId = (result.ticket as { ticket_id: string }).ticket_id
+  expect(runtime.store.tickets.get(secondId)).toMatchObject({ waitingOn: [first.ticket.id], assignments: [{ state: 'pending' }] })
+  // A host resume restarts the interrupted prerequisite but does not launch the waiting dependent.
+  runtime.executor.resume()
+  await runtime.idle()
+  expect(runtime.store.tickets.get(first.ticket.id)!.assignments).toHaveLength(2)
+  expect(runtime.store.tickets.get(secondId)!.assignments).toEqual([expect.objectContaining({ state: 'pending' })])
+  expect(runtime.store.tickets.get(secondId)!.assignments[0]!.startedAt).toBeUndefined()
+  // The prerequisite's ready report releases it exactly once; its pending Assignment stays the only one.
+  await runTool(first.sessionId, 'orchestrator_report', { state: 'ready', summary: '前置完成。' })
+  await runtime.idle()
+  const second = runtime.store.tickets.get(secondId)!
+  expect(second).not.toHaveProperty('waitingOn')
+  expect(second.dependsOn).toEqual([first.ticket.id])
+  expect(second.assignments).toHaveLength(1)
+  expect(second.assignments[0]!.state).toBe('running')
+  expect(relays(`worker-${secondId}`).length).toBeGreaterThan(0)
+})

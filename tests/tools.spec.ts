@@ -489,3 +489,36 @@ it('gives a worker the other messages of the request its ticket was accepted fro
   expect(page).toMatchObject({ batch: [{ trigger_id: other, read: `trigger/${other}` }] })
   expect(await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `trigger/${other}` })).toMatchObject({ trigger_id: other })
 })
+
+it('queues a ticket accepted with depends_on until its prerequisite succeeds, and shows waiting_on on its card', async () => {
+  const first = await h.acceptedTicket(feishu('31', '@bot 先做前置'))
+  const next = feishu('32', '@bot 再做后续')
+  h.runtime.receive(next); await h.runtime.idle()
+  const result = await h.route({ kind: 'accept', trigger_id: next.id, title: 'Second step', worktree_name: 'second-step',
+    acknowledgement: '收到，等前置完成后接着做。', depends_on: [first.ticket.id] })
+  expect(result).toMatchObject({ decision: 'accept', ticket: { state: 'working/queued', waiting_on: [first.ticket.id] } })
+  const secondId = (result.ticket as { ticket_id: string }).ticket_id
+  const waiting = () => h.runtime.store.tickets.get(secondId)!
+  expect(waiting()).toMatchObject({ dependsOn: [first.ticket.id], waitingOn: [first.ticket.id], assignments: [{ state: 'pending' }] })
+  expect(waiting().assignments[0]!.startedAt).toBeUndefined()
+  await h.runtime.idle()
+  expect(waiting().assignments[0]!.state).toBe('pending')
+  // A ticket detail exposes the same waiting state, and no worker Session was created for it yet.
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_read', { resource: `ticket/${secondId}` }))
+    .toMatchObject({ state: 'working/queued', waiting_on: [first.ticket.id] })
+  // Refused accepts name what is wrong and create no ticket.
+  const bogus = feishu('33', '@bot 依赖不存在的单')
+  h.runtime.receive(bogus); await h.runtime.idle()
+  const refuse = async (depends_on: string[]) => ((await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'accept',
+    trigger_id: bogus.id, title: 'Bad', worktree_name: 'bad-step', acknowledgement: '收到。', depends_on }] })).results as Record<string, unknown>[])[0]
+  expect(await refuse(['missing-ticket'])).toMatchObject({ refused: 'Unknown dependency ticket: missing-ticket' })
+  await expect(refuse([''])).rejects.toThrow(/depends_on/)
+  expect(h.runtime.store.tickets.list()).toHaveLength(2)
+  // The prerequisite's ready report ends it and starts the queued ticket automatically.
+  await h.runTool(first.sessionId, 'orchestrator_report', { state: 'ready', summary: '前置做完了。' })
+  await h.runtime.idle()
+  expect(waiting()).not.toHaveProperty('waitingOn')
+  expect(waiting().dependsOn).toEqual([first.ticket.id])
+  expect(waiting().assignments[0]!.state).toBe('running')
+  expect(h.relays(`worker-${secondId}`).length).toBeGreaterThan(0)
+})

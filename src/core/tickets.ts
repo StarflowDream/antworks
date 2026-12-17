@@ -1,7 +1,7 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+import { dependencyMet, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -33,14 +33,27 @@ export class Tickets extends EnginePart {
    * Create the ticket an accept decided, under `mandate`, with the Channels and Threads of the Eval's Triggers, its first
    * Assignment, and the acknowledgement the accept carries, and queue its launch. Its origin is the admissible Trigger that
    * gave the Eval its strength, or the Eval's last Trigger for an Eval recorded before `primary` existed.
+   *
+   * An accept may name other tickets in `dependsOn`: each must exist and, if already ended, must have succeeded
+   * (`completed` or `merged`, see `dependencyMet`). While any named ticket is still open, the first Assignment stays
+   * pending and is not handed to the Executor; `waitingOn` lists those open prerequisites until each ends.
+   * @throws UserError for an unknown dependency, or one that already ended without success.
    */
   create(id: string, decisionId: string, mandate: Mandate, evaluation: Pick<Evaluation, 'triggerIds' | 'primary'>,
     outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, at: string): void {
     const { triggerIds } = evaluation
+    const dependsOn = [...new Set(outcome.dependsOn ?? [])]
+    for (const dependency of dependsOn) {
+      const other = this.repo.tickets.get(dependency)
+      if (!other) throw new UserError('unknownDependency', { ticket: dependency })
+      if (other.ended && !dependencyMet(other)) throw new UserError('dependencyUnmet', { ticket: dependency, outcome: other.ended.outcome })
+    }
+    const waitingOn = dependsOn.filter(dependency => !this.repo.tickets.get(dependency)!.ended)
     // Fall back to the last trigger for Evals recorded before `primary` existed.
     const primary = this.repo.triggers.get(evaluation.primary ?? triggerIds.at(-1)!)
     const origin = { triggerId: primary?.id ?? triggerIds[0]!, triggerIds }
     let ticket: Ticket = { id, title: outcome.title, decisionId, mandate, channels: [], assignments: [], inputs: [], undelivered: [],
+      ...(dependsOn.length ? { dependsOn } : {}), ...(waitingOn.length ? { waitingOn } : {}),
       createdAt: at, updatedAt: at, origin }
     for (const triggerId of triggerIds) {
       const channel = this.repo.triggers.get(triggerId)?.channel
@@ -51,7 +64,8 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
     if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
-    this.options.executor.start(this.require(id), assignment)
+    // A ticket waiting on open prerequisites stays queued; Tickets.end releases it as its prerequisites finish.
+    if (!waitingOn.length) this.options.executor.start(this.require(id), assignment)
     this.emit('ticket.created', { ticketId: id, decisionId, strength: mandate.strength })
   }
   /**
@@ -241,7 +255,8 @@ export class Tickets extends EnginePart {
     if (!liveTicket(ticket) || held) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
     if (running) this.options.executor.deliver(ticket, running)
-    else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.options.executor.start(ticket, latest)
+    // New Inputs do not release a ticket that still waits for prerequisite tickets.
+    else if (latest?.state === 'pending' && !waitsForPerson(ticket) && !ticket.waitingOn?.length) this.options.executor.start(ticket, latest)
   }
   /**
    * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval
@@ -353,13 +368,35 @@ export class Tickets extends EnginePart {
       && (!readBefore(input, until) || ticket.undelivered.includes(input.id)) ? [input.id] : []))
     // An end dated earlier, such as a PR's merge, does not move the ticket's last change back.
     ticket.ended = { at, by, outcome, ...why }; ticket.undelivered = []; ticket.updatedAt = this.now()
-    delete ticket.attention; delete ticket.delivery
+    delete ticket.attention; delete ticket.delivery; delete ticket.waitingOn
     // The Assignments the end stops end with it; the ticket's end says why.
     for (const assignment of stopping) { assignment.state = 'ended'; assignment.endedAt = at }
     this.repo.tickets.save(ticket)
     this.letGo(ticketId, waiting, left)
     this.emit('ticket.ended', { ticketId, by, outcome, ...why })
     for (const assignment of stopping) this.options.executor.stop(ticket, assignment, reason ?? outcome)
+    this.releaseDependents(ticketId, outcome)
+  }
+  /**
+   * A ticket ended with `outcome`: open tickets waiting on it are released. On success (`completed` or `merged`) the
+   * dependency clears from each one's `waitingOn`; when none remain its pending first Assignment starts. On any other
+   * outcome the dependency cannot be met, so the waiting ticket ends as `dropped` with a dependency reason (which
+   * releases tickets waiting on that one in turn). A later human follow-up can resume a ticket that ended as dropped.
+   */
+  private releaseDependents(ticketId: string, outcome: TicketOutcome): void {
+    const succeeded = outcome === 'completed' || outcome === 'merged'
+    for (const waiting of this.repo.tickets.open()) {
+      if (!waiting.waitingOn?.includes(ticketId)) continue
+      if (!succeeded) { this.end(waiting.id, 'executor', 'dropped', this.now(), `dependency ${ticketId} ended ${outcome}`); continue }
+      const remaining = waiting.waitingOn.filter(id => id !== ticketId)
+      waiting.waitingOn = remaining
+      waiting.updatedAt = this.now()
+      if (remaining.length) { this.repo.tickets.save(waiting); continue }
+      delete waiting.waitingOn
+      this.repo.tickets.save(waiting)
+      const pending = latestAssignment(waiting)
+      if (pending?.state === 'pending' && !waitsForPerson(waiting)) this.options.executor.start(this.require(waiting.id), pending)
+    }
   }
   /**
    * Whether a ticket's work has not finished at a close at `at`: its worker took up a person's message the ticket decides and

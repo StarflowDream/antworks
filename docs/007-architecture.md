@@ -99,6 +99,7 @@ The Engine keeps batching, authorization, fan-out, resume and attention lifecycl
 - `followupOwners`: the Tickets still responsible for a human follow-up received on their own Threads. A Ticket can be live or ended without a human stop and waiting to resume. Handing back the message ends that ownership.
 - `settled`: a Decision resolved the request; stop, unavailable, routed and refused-stop Decisions do not count.
 - `ticketStage` (`src/core/stage.ts`): implements the stage table in [003 Execution](003-execution.md).
+- Ticket dependencies: `Tickets.create` records an accept's `dependsOn` and the still-open subset in `waitingOn`, leaving the first Assignment pending; `Tickets.end` clears or drops waiters through `releaseDependents`. A ticket waiting on prerequisites is `working/queued`, and `DshExecutor.resume`, `Tickets.addInput` and `Tickets.create` never start its pending Assignment while `waitingOn` is non-empty.
 
 When a Ticket ends, unread follow-ups return to Eval unless another Ticket still owns them or another disposition settled them. Acknowledged, answered and handed-back messages are excluded. For older records without acknowledgement dispositions, the outbox receipt supplies that fact. A final Report also covers messages waiting when the Assignment began, including the message that resumed it. The message that stopped a Ticket is not automatically re-evaluated.
 

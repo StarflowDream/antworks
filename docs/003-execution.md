@@ -20,6 +20,12 @@ A `person` stage means the Ticket cannot continue without human input. A new hum
 
 An `idle` Ticket has finished its turn without an outstanding question. A Trigger on a subscribed Thread can continue it.
 
+### Ticket dependencies
+
+An accept through `orchestrator_route` may pass `depends_on`: existing ticket IDs that must end successfully before the new ticket's work starts. The new ticket is created with its first Assignment pending and `waitingOn` the prerequisites that are still open; it shows as `working/queued`, holds no worker slot, and receives no launch from `Tickets.create`, from new Inputs, or from `DshExecutor.resume` after a restart. Inputs may still queue for it.
+
+When a prerequisite ends `completed` or `merged`, it is cleared from `waitingOn`; once none remain, the pending Assignment is started automatically. A prerequisite that ends with any other outcome (`dropped`, `stopped`, `closed`) cannot be met: each ticket still waiting on it ends as `dropped` by the Executor, with reason `dependency <ticket id> ended <outcome>`, which propagates to its own dependents. Its `ticket.ended` notice reaches the main Session like any other. An accept that names an unknown ticket or one that already ended without success is refused, and a successful prerequisite named at creation is already satisfied. A later human follow-up can resume a ticket dropped this way under its unchanged Mandate, without re-applying the old dependency.
+
 ## The Executor
 
 Each Ticket gets an Executor Session named `worker-<ticket id>` and a directory named after the Ticket's short name. Directories are created under the configured execution root, which defaults to `<stateDir>/work`.

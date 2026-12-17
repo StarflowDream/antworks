@@ -4,6 +4,8 @@ export const USER_ERRORS = {
   unknownProblem: ['missing', 'Unavailable Eval not found'],
   unknownTrigger: ['missing', 'Unknown trigger'],
   unknownAssignment: ['missing', 'Unknown assignment'],
+  unknownDependency: ['missing', 'Unknown dependency ticket: {ticket}'],
+  dependencyUnmet: ['refused', 'Dependency ticket {ticket} already ended without success ({outcome}); the accept was refused'],
   unknownBlock: ['missing', 'Unknown settings block: {block}'],
   unknownPromptRevision: ['missing', 'Unknown prompt revision {revision}'],
   unknownPromptPart: ['refused', 'Unknown built-in prompt part {part}'],

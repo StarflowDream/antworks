@@ -685,6 +685,8 @@ const TEXT = {
   'userError.unknownProblem': ['找不到这个未完成的评估。', USER_ERRORS.unknownProblem[1]],
   'userError.unknownTrigger': ['找不到这个触发。', USER_ERRORS.unknownTrigger[1]],
   'userError.unknownAssignment': ['找不到这个派工。', USER_ERRORS.unknownAssignment[1]],
+  'userError.unknownDependency': ['找不到这个依赖工单：{ticket}', USER_ERRORS.unknownDependency[1]],
+  'userError.dependencyUnmet': ['依赖的工单 {ticket} 已结束但没有成功（{outcome}），无法接单。', USER_ERRORS.dependencyUnmet[1]],
   'userError.unknownBlock': ['没有这个设置块：{block}', USER_ERRORS.unknownBlock[1]],
   'userError.unknownPromptRevision': ['没有提示词版本 {revision}。', USER_ERRORS.unknownPromptRevision[1]],
   'userError.unknownPromptPart': ['没有内置提示词段落 {part}。', USER_ERRORS.unknownPromptPart[1]],

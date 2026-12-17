@@ -290,6 +290,13 @@ export interface Ticket {
   /** Inputs not yet handed to a running assignment. */
   undelivered: string[]
   /**
+   * Tickets named as prerequisites when this ticket was accepted: each must end `completed` or `merged` before its
+   * work starts. Kept as a record; `waitingOn` holds the ones still open.
+   */
+  dependsOn?: string[]
+  /** Accepted dependencies still unresolved. While non-empty, its pending first Assignment is not started by the Executor. */
+  waitingOn?: string[]
+  /**
    * Threads a Source made the ticket follow, such as its pull requests': a `ready` report ends the ticket only once
    * `followsDone` holds; the close that makes it hold ends the ticket with that outcome unless its work has not finished (see
    * `Tickets.unfinished`), and then its next `ready` or `dropped` report ends it.
@@ -332,6 +339,9 @@ export function reached(ticket: Ticket, trigger: Trigger, thread: (key: string) 
   }) || (input && (context || !trigger.threads.every(ref => thread(threadKey(ref))?.context?.includes(ticket.id))))
 }
 export const latestAssignment = (ticket: Ticket): Assignment | undefined => ticket.assignments.at(-1)
+/** Whether a ticket ended with the outcome its dependents wait for: `completed` without followed threads, or `merged`. */
+export const dependencyMet = (ticket: Pick<Ticket, 'ended'>): boolean =>
+  ticket.ended?.outcome === 'completed' || ticket.ended?.outcome === 'merged'
 /** The latest report any of a ticket's Assignments made, which is what the ticket last said. */
 export const latestReport = (ticket: Pick<Ticket, 'assignments'>): Assignment['report'] => ticket.assignments.findLast(assignment => assignment.report)?.report
 /**

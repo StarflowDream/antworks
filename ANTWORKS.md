@@ -17,6 +17,10 @@
 4. **`ops/`**：watchdog / verifier 独立循环（从作者 `_scratch/superagent` 收进来的 4 个 `.mjs`，导入路径改成相对 `../src/...`；`verifier.mjs` 的声明白名单接受 `handoff.mjs --verify` 且工作区由 `ANTWORKS_VERIFY_WS` 指）。不含任何 `run-*.cmd/vbs` 个人路径包装。
 5. **B站回复口吻提示**（2026-12-17 补）：`prompts/replies.md` 末尾新增 `## Human voice on Bilibili comments and DMs` 英文规则节（orchestrator 与 worker 都注入 `runtime/replies`），要求像人回人、短而具体、口语第一人称，禁工作日志、旁白动作与套话；原回复协议段落不变。同节随后追加 `### Cadence: avoid the “鱼八股” pattern` 的 10 条英文节奏规则：去「鱼八股」是改骨架与节奏而非禁词表——别句句落判词或金句、别重复对称或三段排比、别默认「不是…而是…」骨架，别用定调句开场收尾或用短句拆行装主持人腔；允许普通连接、废话、模糊与停顿，句尾不硬甩总结，事实仍须精确。
 
+## 相对上游的改动（续，2026-12-18）
+
+6. **工单前置依赖**（参考 DSHGo 任务板的依赖解锁）：`orchestrator_route` 的 `kind=accept` 可带 `depends_on: ticketId[]`（最多 10 个）。`Ticket` 新增可选 `dependsOn` / `waitingOn`；前置还开着时工单保持 `working/queued`、首派工 pending 不启动、不占 worker 槽，`addInput` 与重启 `resume` 都不提前启动。前置以 `completed`/`merged` 结束后从 `waitingOn` 清除，全部清完自动启动首派工；前置以 `dropped`/`stopped`/`closed` 结束则等待方以 `dropped`（reason `dependency <id> ended <outcome>`）结束并逐级传播。接单时引用不存在或已失败的前置会被拒绝（`unknownDependency` / `dependencyUnmet`）；已成功的前置立即满足。卡片/工单详情带 `waiting_on` / `waitingOn`。不改数据库 schema（JSON 行内的可选字段）。
+
 ## 依赖 / 构建
 
 - 继承上游 `package.json`：`engines.node = ^22.19.0 || >=24.0.0`、`engines.dsh = ^0.2.1-alpha.2`；本机实际跑在 **DSH 0.3.0-rc.2 + Node 24.21**。

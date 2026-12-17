@@ -1619,3 +1619,119 @@ describe('ignores from the card', () => {
     expect(() => h.engine.decide('5', { kind: 'accept', title: 'Fix', scope: 'small', reason: 'chat' })).toThrow(new UserError('notExplicit'))
   })
 })
+
+describe('ticket dependencies', () => {
+  const request = (h: ReturnType<typeof harness>, id: string, thread = `t-${id}`) => {
+    h.engine.receive(trigger(id, { threads: [{ source: 'chat', id: thread }] }))
+    h.pump()
+    return h.requests.at(-1)!
+  }
+  const acceptAfter = (h: ReturnType<typeof harness>, id: string, dependsOn: string[], thread = `t-${id}`) => {
+    const candidate = request(h, id, thread)
+    return h.decide(candidate, { kind: 'accept', title: `After ${id}`, scope: 'small', reason: 'requested', acknowledgement: 'ok', dependsOn })
+  }
+  const startsFor = (h: ReturnType<typeof harness>, ticketId: string) =>
+    vi.mocked(h.executor.start).mock.calls.filter(([ticket]) => ticket.id === ticketId).length
+
+  it('keeps a dependent ticket queued without a launch until its prerequisite completes, then starts it once', () => {
+    const h = harness()
+    const first = accepted(h)
+    const startsBefore = vi.mocked(h.executor.start).mock.calls.length
+    const second = acceptAfter(h, '2', [first.ticketId!])
+    h.settle()
+    const id = second.ticketId!
+    let ticket = h.repo.tickets.get(id)!
+    expect(ticket).toMatchObject({ dependsOn: [first.ticketId], waitingOn: [first.ticketId], assignments: [{ state: 'pending' }] })
+    expect(ticket.assignments).toHaveLength(1)
+    expect(runningAssignment(ticket)).toBeUndefined()
+    expect(ticketStage(ticket)).toEqual({ stage: 'working', action: 'queued' })
+    expect(vi.mocked(h.executor.start).mock.calls.length).toBe(startsBefore)
+    // New inputs queue but do not release a ticket still waiting on its prerequisite.
+    h.engine.note(id, 'context for later')
+    h.settle()
+    ticket = h.repo.tickets.get(id)!
+    expect(ticket.undelivered).toHaveLength(1)
+    expect(ticket.assignments).toHaveLength(1)
+    expect(startsFor(h, id)).toBe(0)
+    // A progress report on the prerequisite does not release it; its final ready report does.
+    h.engine.report(first.ticketId!, { state: 'progress', summary: 'working' })
+    expect(h.repo.tickets.get(id)!.waitingOn).toEqual([first.ticketId])
+    expect(startsFor(h, id)).toBe(0)
+    h.engine.report(first.ticketId!, { state: 'ready', summary: 'first is done' })
+    ticket = h.repo.tickets.get(id)!
+    expect(ticket).not.toHaveProperty('waitingOn')
+    expect(ticket.dependsOn).toEqual([first.ticketId])
+    expect(startsFor(h, id)).toBe(1)
+    expect(ticket.assignments[0]!.state).toBe('pending')
+    h.settle()
+    ticket = h.repo.tickets.get(id)!
+    expect(runningAssignment(ticket)?.id).toBe(ticket.assignments[0]!.id)
+    // The input that waited for the launch was delivered with it.
+    expect(h.delivered).toEqual([[id, ticket.inputs.at(-1)!.id]])
+    // Receiving the delivery does not start it a second time; its own ready report completes it.
+    h.engine.report(id, { state: 'ready', summary: 'second is done' })
+    expect(h.repo.tickets.get(id)!.ended).toMatchObject({ by: 'executor', outcome: 'completed' })
+    expect(startsFor(h, id)).toBe(1)
+  })
+
+  it('waits for every prerequisite, releases when the last succeeds, and treats an already successful one as satisfied', () => {
+    const h = harness()
+    const a = accepted(h, '1', 'a')
+    const b = accepted(h, '2', 'b')
+    const c = acceptAfter(h, '3', [a.ticketId!, b.ticketId!, a.ticketId!], 'c')
+    h.settle()
+    const id = c.ticketId!
+    expect(h.repo.tickets.get(id)!.dependsOn).toEqual([a.ticketId, b.ticketId])
+    expect(h.repo.tickets.get(id)!.waitingOn).toEqual([a.ticketId, b.ticketId])
+    expect(startsFor(h, id)).toBe(0)
+    h.engine.report(a.ticketId!, { state: 'ready', summary: 'a done' })
+    expect(h.repo.tickets.get(id)!.waitingOn).toEqual([b.ticketId])
+    expect(startsFor(h, id)).toBe(0)
+    // A new accept may name a prerequisite that already succeeded: it is satisfied at creation.
+    const d = acceptAfter(h, '4', [a.ticketId!], 'd')
+    h.settle()
+    const late = h.repo.tickets.get(d.ticketId!)!
+    expect(late.dependsOn).toEqual([a.ticketId])
+    expect(late).not.toHaveProperty('waitingOn')
+    expect(startsFor(h, d.ticketId!)).toBe(1)
+    h.engine.report(b.ticketId!, { state: 'ready', summary: 'b done' })
+    expect(startsFor(h, id)).toBe(1)
+    h.settle()
+    expect(runningAssignment(h.repo.tickets.get(id)!)?.state).toBe('running')
+  })
+
+  it('drops waiting tickets when a prerequisite ends without success, recursively, and refuses accepts naming failed or unknown tickets', () => {
+    const h = harness()
+    const a = accepted(h, '1', 'a')
+    const b = acceptAfter(h, '2', [a.ticketId!], 'b')
+    const c = acceptAfter(h, '3', [b.ticketId!], 'c')
+    h.settle()
+    expect(h.repo.tickets.get(c.ticketId!)!.waitingOn).toEqual([b.ticketId])
+    h.engine.report(a.ticketId!, { state: 'dropped', summary: 'nothing to do' })
+    const bEnded = h.repo.tickets.get(b.ticketId!)!
+    expect(bEnded.ended).toMatchObject({ by: 'executor', outcome: 'dropped', reason: `dependency ${a.ticketId} ended dropped` })
+    expect(bEnded).not.toHaveProperty('waitingOn')
+    expect(startsFor(h, b.ticketId!)).toBe(0)
+    const cEnded = h.repo.tickets.get(c.ticketId!)!
+    expect(cEnded.ended).toMatchObject({ by: 'executor', outcome: 'dropped', reason: `dependency ${b.ticketId} ended dropped` })
+    expect(startsFor(h, c.ticketId!)).toBe(0)
+    // A stopped prerequisite is not a successful end either.
+    const e = accepted(h, '4', 'e')
+    const f = acceptAfter(h, '5', [e.ticketId!], 'f')
+    h.settle()
+    h.engine.stopTicket(e.ticketId!, 'not needed')
+    expect(h.repo.tickets.get(f.ticketId!)!.ended).toMatchObject({ by: 'executor', outcome: 'dropped', reason: `dependency ${e.ticketId} ended stopped` })
+    expect(startsFor(h, f.ticketId!)).toBe(0)
+    // An accept naming an unknown ticket is refused and records nothing.
+    const before = h.repo.tickets.list().length
+    const unknown = request(h, '6', 'g')
+    expect(() => h.decide(unknown, { kind: 'accept', title: 'Bad', scope: 'small', reason: 'requested', acknowledgement: 'ok', dependsOn: ['missing'] }))
+      .toThrow('Unknown dependency ticket: missing')
+    expect(h.repo.tickets.list()).toHaveLength(before)
+    // A ticket that already ended without success cannot be named as a prerequisite either.
+    const late = request(h, '7', 'h')
+    expect(() => h.decide(late, { kind: 'accept', title: 'Late', scope: 'small', reason: 'requested', acknowledgement: 'ok', dependsOn: [a.ticketId!] }))
+      .toThrow('Dependency ticket')
+    expect(h.repo.tickets.list()).toHaveLength(before)
+  })
+})
