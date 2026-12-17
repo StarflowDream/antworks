@@ -24,7 +24,7 @@ function fakeCtx() {
 }
 
 describe('bili-comments source', () => {
-  it('评论 → Trigger：thread 是 bv:rpid，actor 是评论者，human=true，带可回评 channel 且 thread 与 key 一致', () => {
+  it('评论 → Trigger：thread 是 bv:rpid，actor 是评论者，human=true，addressed=direct，带可回评 channel 且 thread 与 key 一致', () => {
     const trigger = commentTrigger(comment())
     expect(trigger?.id).toMatch(/.+/)
     expect(trigger?.source).toBe('bili-comments')
@@ -37,7 +37,7 @@ describe('bili-comments source', () => {
       address: { bv: 'BV1TEST', oid: '117500574433507', rpid: '327157260448' },
     })
     expect(trigger?.channel?.thread).toBe(threadKey(trigger!.threads[0]!))
-    expect(trigger?.addressed).toBeUndefined()
+    expect(trigger?.addressed).toBe('direct')
     expect(trigger?.meta).toMatchObject({ bv: 'BV1TEST', oid: 117500574433507, rpid: 327157260448 })
   })
 
@@ -80,7 +80,7 @@ describe('bili-comments source', () => {
     expect(commentKeyId(comment({ bv: 'A', rpid: 9 }))).not.toBe(commentKeyId(comment({ bv: 'B', rpid: 9 })))
   })
 
-  it('Source kind 声明了接收范围和 policy（评论默认不是 explicit）；scope 用 observed 行', () => {
+  it('Source kind 声明了接收范围和 policy（评论为 direct，名单由 policy 决定）；scope 用 observed 行', () => {
     expect(biliCommentsKind.kind).toBe('bili-comments')
     expect(biliCommentsKind.scope?.({ meta: {} }, CONFIG)).toEqual({ listened: true, observed: true, row: 'bili-comments' })
     expect(biliCommentsKind.channel).toBeDefined()

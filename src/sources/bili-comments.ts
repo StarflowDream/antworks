@@ -7,6 +7,8 @@
  *   Trigger = 一条顶层评论（rpids 全局唯一，id = key('bili-comments', `${bv}:${rpid}`)）
  *   Thread  = `${bv}:${rpid}`，即「一条评论 + 它下面的回复」
  *   Actor   = 评论者用户名（human: true）
+ *   Addressed = 'direct'：评论一律视为直接对账号说；只有 `policy.sources['bili-comments'].allowed` 里的评论者
+ *               因此成为 explicit，其余由 `admission.unlistedAddressed`（inferred/ignore）决定。
  *   Channel = { source, thread: `bili-comments:${bv}:${rpid}`, address: { bv, oid, rpid } }（thread 与 key 约定一致）；
  *             worker 的 reply 经 outbox POST /x/v2/reply/add 回到该评论（root=parent=rpid）。
  *
@@ -112,7 +114,11 @@ export async function fetchBiliComments(config: Partial<BiliCommentsConfig> = {}
 
 export const commentKeyId = (row: Pick<BiliComment, 'bv' | 'rpid'>): string => `${row.bv}:${row.rpid}`
 
-/** 一条新评论 → Trigger，带能回评的 channel（thread 与 Thread key 一致）。 */
+/**
+ * 一条新评论 → Trigger，带能回评的 channel（thread 与 Thread key 一致）。
+ * 评论一律视为直接对账号说（addressed:'direct'）；但只有 `policy.sources['bili-comments'].allowed` 里的
+ * 评论者会成为 explicit，其余由 `admission.unlistedAddressed`（inferred/ignore）决定。
+ */
 export function commentTrigger(row: BiliComment): Trigger | undefined {
   if (!row || !row.bv || !row.rpid || !String(row.text ?? '').trim()) return undefined
   const id = commentKeyId(row)
@@ -123,6 +129,7 @@ export function commentTrigger(row: BiliComment): Trigger | undefined {
     threads: [{ source: SOURCE, id }],
     actor: { source: SOURCE, id: String(row.uid || `oid:${row.oid}`) },
     human: true,
+    addressed: 'direct',
     at,
     text: String(row.text),
     channel: { source: SOURCE, thread: `bili-comments:${id}`, address: { bv: String(row.bv), oid: String(row.oid), rpid: String(row.rpid) } },
@@ -248,7 +255,7 @@ export const biliCommentsKind: SourceKind<BiliCommentsConfig> = {
     fields: [{ key: 'allowed', type: 'rows', label: { zh: '能发起工作的评论者', en: 'Commenters who may originate work' }, columns: [
       { key: 'id', type: 'text', label: { zh: '评论者（用户名）', en: 'Commenter (username)' } },
       { key: 'name', type: 'text', label: { zh: '备注', en: 'Note' }, optional: true }] }],
-    explicit: { zh: '评论区不是对话，本 Source 不把任何评论当「点名请求」；是否进入评估由 admission 表决定。', en: 'A comment section is not a chat; this Source never marks a comment as addressed. The admission table decides candidacy.' },
+    explicit: { zh: '评论一律视为直接对账号说；名单里的评论者因此是明确的请求，其余由 admission.unlistedAddressed 决定（默认忽略）。', en: 'Every comment is treated as addressed directly to the account; a listed commenter is therefore an explicit request, while others are decided by admission.unlistedAddressed (ignored by default).' },
     rows: () => [{ id: SOURCE, label: { zh: '视频评论（全部视频）', en: 'Video comments (all videos)' }, note: { zh: '每支视频最新一页', en: 'Latest page per video' }, cells: { listedUnaddressed: true, unlistedAddressed: true, unlistedUnaddressed: true } }],
   },
   threadContext: {

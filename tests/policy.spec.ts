@@ -5,6 +5,7 @@ import { migrateSettings } from '../src/app/migration.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
+import { biliCommentsKind, commentTrigger } from '../src/sources/bili-comments.ts'
 import type { Thread, Ticket, Trigger } from '../src/core/index.ts'
 
 const MEMBER = 'ou_alice'
@@ -85,6 +86,32 @@ describe('gate', () => {
     expect(policy.gate(feishu({ human: false }), thread(), [])).toEqual({ admissible: false, reason: 'not_human' })
     expect(policy.gate(feishu({ actor: { source: 'feishu', id: 'ou_guest' } }), thread(), [])).toEqual({ admissible: false, reason: 'not_a_member' })
     expect(policy.gate(unaddressed({ meta: { chatId: CHAT, direct: false, mentioned: false } }), thread(), [])).toEqual({ admissible: false, reason: 'no_mention' })
+  })
+  it('marks a listed Bilibili commenter explicit because comments are addressed direct; unlisted commenters follow the unlistedAddressed cell', () => {
+    const COMMENT = 'OnlyClaws-ESP框架'
+    const STRANGER = '路人评论者'
+    const comment = (uid: string): Trigger => commentTrigger({ bv: 'BV1TEST', oid: 117500574433507, rpid: 327157260448, uid, text: '这期说了一个可验证的点', ctime: 1797400000 })!
+    const biliThread = (): Thread => ({ key: 'bili-comments:BV1TEST:327157260448', ref: { source: 'bili-comments', id: 'BV1TEST:327157260448' }, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} })
+    const bili = (unlisted: 'inferred' | 'ignore') => {
+      const settings = SettingsSchema.parse({ ...base,
+        eval: { ...base.eval, mode: 'observe' },
+        sources: { ...base.sources, 'bili-comments': { enabled: true, config: {} } },
+        policy: { ...base.policy, sources: { ...base.policy.sources, 'bili-comments': { allowed: [{ id: COMMENT }], admission: { 'bili-comments': { unlistedAddressed: unlisted } } } } } })
+      const registry = new SourceRegistry(() => settings)
+      registry.register(biliCommentsKind)
+      return { registry, policy: settingsPolicy(settings, registry) }
+    }
+    const listedTrigger = comment(COMMENT)
+    expect(listedTrigger.addressed).toBe('direct')
+    for (const unlisted of ['inferred', 'ignore'] as const) {
+      const { registry, policy: biliPolicy } = bili(unlisted)
+      expect(registry.scope(listedTrigger)).toEqual({ listened: true, observed: true, row: 'bili-comments' })
+      expect(biliPolicy.gate(listedTrigger, biliThread(), [])).toMatchObject({ admissible: true, strength: 'explicit',
+        basis: { via: 'addressed', source: 'bili-comments', row: 'bili-comments', sender: COMMENT, addressed: 'direct' } })
+    }
+    expect(bili('inferred').policy.gate(comment(STRANGER), biliThread(), [])).toMatchObject({ admissible: true, strength: 'inferred',
+      basis: { via: 'admission', source: 'bili-comments', row: 'bili-comments', cell: 'unlistedAddressed', addressed: 'direct', observation: { mode: 'observe' } } })
+    expect(bili('ignore').policy.gate(comment(STRANGER), biliThread(), [])).toEqual({ admissible: false, reason: 'not_a_member' })
   })
 })
 describe('admission table', () => {
