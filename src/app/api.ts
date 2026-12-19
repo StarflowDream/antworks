@@ -10,6 +10,7 @@ import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } f
 import type { TicketListView } from './views/tickets.ts'
 import type { CommandRecord } from '../core/index.ts'
 import type { TaskResult } from './task-service.ts'
+import type { TranscriptPage } from './transcript.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -34,6 +35,7 @@ export interface Api {
   'POST decisions/:id/dismiss': { response: { dismissed: true } }
   'GET tickets': { query?: Paged & { state?: TicketFilter }; response: TicketListView }
   'GET tickets/:id': { response: TicketPageView }
+  'GET sessions/:id/transcript': { query?: { after?: number; limit?: number; full?: 0 | 1 }; response: TranscriptPage }
   'POST tickets/:id/retry': { response: TaskResult }
   'POST tickets/stop-all': { response: TaskResult }
   'POST tickets/:id/stop': { response: TaskResult }

@@ -116,7 +116,7 @@ it('shows a Ticket with its stage, its Mandate details with the Trigger and Deci
   await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
   expect(document.querySelector('.dt-page-title h2')?.textContent).toBe('修复回归')
   // Progress is in the Channels and the Session, so the page has no report section.
-  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['授权详情', '未送达的输入', '订阅的线程'])
+  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['授权详情', '给执行器留言', '执行器会话记录', '未送达的输入', '订阅的线程'])
   expect(document.querySelector('.dt-status-line .dt-stage')?.textContent).toBe(zh.executingLabel)
   expect(document.querySelector('.dt-status-line .dt-stage .dt-spinner')).not.toBeNull()
   // A Thread this Ticket follows reads as subscribed on its page, though no other Ticket follows it.
@@ -282,4 +282,85 @@ it('sends one stop for a double click on Confirm', async () => {
   const confirm = find(zh.confirm)
   await act(async () => { confirm.click(); confirm.click() })
   expect(server.requests.filter(request => request.path === 'tickets/t1/stop')).toHaveLength(1)
+})
+
+it('retries a failed Ticket from its page after confirmation through the TaskService route', async () => {
+  const t1 = server.ticketDetails.t1!
+  server.ticketDetails.t1 = { ...t1, actions: { ...t1.actions, retry: true }, summary: '受阻：等待重试' }
+  await mount()
+  await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
+  await click(zh.retry)
+  expect(server.requests.some(request => request.path.endsWith('/retry'))).toBe(false)
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('为“修复回归”结束当前派工并重新派工')
+  await click(zh.confirm)
+  expect(server.requests.some(request => request.path === 'tickets/t1/retry' && request.method === 'POST')).toBe(true)
+})
+
+it('shows the worker transcript as read-only summaries, loads full text only for the clicked entry, and pages with Load more', async () => {
+  server.transcriptLimit = 2
+  await mount()
+  await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
+  const calls = () => server.requests.filter(request => request.path.startsWith('sessions/worker-t1/transcript'))
+  // Only the first summary page is read on open: one flush-backed request, no full text, no tool arguments or output.
+  expect(calls().map(request => request.path)).toEqual(['sessions/worker-t1/transcript?after=0&limit=50'])
+  expect(text()).toContain('请修复登录页回归')
+  expect(text()).toContain('我先查看登录页的实现，然后…')
+  expect(text()).not.toContain('给出完整修复方案与测试结论')
+  expect(text()).not.toContain('登录页源码（完整输出）')
+  expect(text()).not.toContain('"path":"src/login.ts"')
+  // Only truncated entries offer an explicit full read; clicking the assistant message requests exactly that raw event.
+  expect(all('button.dt-more').map(button => button.textContent)).toEqual([zh.expand])
+  await click(all('button.dt-more')[0]!)
+  expect(calls().map(request => request.path)).toContain('sessions/worker-t1/transcript?after=1&limit=1&full=1')
+  expect(text()).toContain('给出完整修复方案与测试结论')
+  expect(all('button.dt-more')[0]!.getAttribute('aria-expanded')).toBe('true')
+  // Load more asks for the next raw offset; the next page appends the tool call and result as summaries.
+  await click(zh.loadMore)
+  expect(calls().map(request => request.path)).toContain('sessions/worker-t1/transcript?after=2&limit=50')
+  expect(text()).toContain('调用工具 read_file')
+  expect(text()).toContain('工具 read_file · 成功')
+  expect(text()).not.toContain('登录页源码（完整输出）')
+  // Expanding the tool result is another explicit full read, for that one event only.
+  const expandAgain = all('button.dt-more').filter(button => button.textContent === zh.expand)
+  expect(expandAgain).toHaveLength(2)
+  await click(expandAgain[1]!)
+  expect(calls().map(request => request.path)).toContain('sessions/worker-t1/transcript?after=3&limit=1&full=1')
+  expect(text()).toContain('登录页源码（完整输出）')
+  // The Ticket's own polling did not refetch the transcript: four explicit user actions, four transcript requests.
+  expect(calls()).toHaveLength(4)
+})
+
+it('sends a structured note from the Ticket page, clears the field and reloads the Ticket', async () => {
+  await mount()
+  await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
+  const input = field<HTMLTextAreaElement>(zh.noteLabel)
+  expect(find(zh.noteSubmit).hasAttribute('disabled')).toBe(true)
+  await type(input, '  补充：配置键在 settings.ts  ')
+  expect(find(zh.noteSubmit).hasAttribute('disabled')).toBe(false)
+  const before = server.requests.filter(request => request.path === 'tickets/t1').length
+  await click(zh.noteSubmit)
+  expect(server.requests.find(request => request.path === 'tickets/t1/note')).toMatchObject({ method: 'POST',
+    body: { text: '补充：配置键在 settings.ts' } })
+  expect(document.querySelector('.dt-toast')?.textContent).toBe(zh.noteSent)
+  expect(field<HTMLTextAreaElement>(zh.noteLabel).value).toBe('')
+  expect(server.requests.filter(request => request.path === 'tickets/t1').length).toBeGreaterThan(before)
+})
+
+it('hides the note form on an ended Ticket while keeping its read-only transcript available', async () => {
+  const t1 = server.ticketDetails.t1!
+  server.ticketDetails.t1 = { ...t1, ended: { at: '2026-09-22T00:05:00Z', by: 'human', outcome: 'stopped' } }
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  expect(text()).toContain(zh.transcript)
+  expect(text()).toContain('请修复登录页回归')
+  expect(all('textarea')).toHaveLength(0)
+  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).not.toContain(zh.noteTitle)
+})
+
+it('shows an unavailable transcript as an error instead of an empty list', async () => {
+  delete server.transcripts['worker-t1']
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  expect(text()).toContain('not a dispatcher or worker Session of this Superagent')
+  expect(text()).not.toContain(zh.transcriptEmpty)
 })

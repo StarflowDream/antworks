@@ -136,7 +136,11 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
  * @param options.frontSessionId - configures the human-facing conversation window; `createFront` (default true) creates its
  *   idle Agent before the Runtime starts, as an open chat window is, while false leaves the id pointing at no loaded Agent.
  */
-export async function startRuntime(seed?: (store: Store) => void, options: { frontSessionId?: string; createFront?: boolean } = {}) {
+export async function startRuntime(seed?: (store: Store) => void, options: {
+  frontSessionId?: string; createFront?: boolean
+  /** Persisted transcript events by Session id for transcript tests; `null` makes that Session's log absent (NotFound). */
+  transcripts?: Record<string, readonly unknown[] | null>
+} = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
   const repository = { default_branch: 'master', permissions: { push: true } }
@@ -237,8 +241,34 @@ export async function startRuntime(seed?: (store: Store) => void, options: { fro
     prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),
     inspect: vi.fn(async () => ({ events: [] })),
   }
-  const reader = { read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} }
-  const persistence = { flush: vi.fn(async () => {}), open: vi.fn(async () => reader) }
+  const transcripts = new Map<string, readonly unknown[] | null>(Object.entries(options.transcripts ?? {}))
+  const readers: { id: string; access: string; read: Mock; close: Mock; append: Mock; flush: Mock }[] = []
+  const emptyReader = () => ({ read: async () => ({ events: [] }), close: vi.fn(async () => {}), append: vi.fn(async () => {}),
+    flush: vi.fn(async () => {}), [Symbol.asyncDispose]: async () => {} })
+  const persistence = {
+    flush: vi.fn(async () => {}),
+    open: vi.fn(async (id: string, access: string) => {
+      if (access !== 'read') throw new Error('The test fixture only opens read handles')
+      // Sessions without configured events keep the historical empty history that AgentDelivery's tests rely on.
+      const events = transcripts.get(id)
+      if (events === undefined) return emptyReader()
+      if (events === null) {
+        const error = new Error(`Session ${id} has no persisted log`)
+        error.name = 'SessionPersistenceNotFoundError'
+        throw error
+      }
+      const reader = {
+        id, access,
+        read: vi.fn(async (offset = 0, length = events.length) => ({ events: events.slice(offset, offset + length), eventState: 'detached' })),
+        close: vi.fn(async () => {}),
+        append: vi.fn(async () => { const error = new Error('Session is read-only'); error.name = 'SessionReadOnlyError'; throw error }),
+        flush: vi.fn(async () => { const error = new Error('Session is read-only'); error.name = 'SessionReadOnlyError'; throw error }),
+        [Symbol.asyncDispose]: async () => { await reader.close() },
+      }
+      readers.push(reader)
+      return reader
+    }),
+  }
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
@@ -278,7 +308,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: { fro
   /** Parsed JSON payloads delivered to `sessionId`. */
   const relays = (sessionId: string) => deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId)
     .map(call => JSON.parse(call.text) as Record<string, unknown>)
-  const candidates = () => relays(runtime.masterId).filter(item => item.kind === 'candidate').map(item => item.trigger_id)
+  const candidates = () => relays(runtime.orchestratorSessionId).filter(item => item.kind === 'candidate').map(item => item.trigger_id)
   const runTool = async (sessionId: string, name: string, args: unknown) => {
     const tool = tools.get(sessionId)?.get(name)
     if (!tool) throw new Error(`Tool ${name} is not registered for ${sessionId}`)
@@ -287,7 +317,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: { fro
   }
   /** Route one decision with the main Session's orchestrator_route, answering its result; a refused one throws its reason. */
   async function route(item: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const { results } = await runTool(runtime.masterId, 'orchestrator_route', { decisions: [item] }) as { results: Record<string, unknown>[] }
+    const { results } = await runTool(runtime.orchestratorSessionId, 'orchestrator_route', { decisions: [item] }) as { results: Record<string, unknown>[] }
     if (results[0]!.refused) throw new Error(String(results[0]!.refused))
     return results[0]!
   }
@@ -299,10 +329,12 @@ export async function startRuntime(seed?: (store: Store) => void, options: { fro
     const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
     return { trigger, ticket, sessionId: `worker-${ticket.id}` }
   }
-  async function api(method: string, path: string, json?: unknown) {
+  async function api(method: string, path: string, json?: unknown, headers: Record<string, string | undefined> = {}) {
     let status = 0, text = ''
     const chunks = json === undefined ? [] : [Buffer.from(JSON.stringify(json))]
-    const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' }, async *[Symbol.asyncIterator]() { yield* chunks } }
+    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers })
+      .filter(([, value]) => value !== undefined))
+    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
@@ -312,6 +344,6 @@ export async function startRuntime(seed?: (store: Store) => void, options: { fro
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
   return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
-    jobs, subagents, step, claim }
+    jobs, subagents, step, claim, persistence, readers, transcripts }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>

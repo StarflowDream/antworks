@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { act, useState, type ComponentType } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -19,8 +21,6 @@ function fixture(listed: string[]) {
     slots: { inject: (_name: string, register: () => void) => register(), register: (options: Entry['options'], component: Entry['component']) => { entries.push({ options, component }); return () => {} } },
     locale: { register: (ns: string, value: unknown) => { dictionaries[ns] = value; return () => {} }, bind: () => t },
     effect: (effect: () => unknown) => { effect() },
-    sessions: { list: { getSnapshot: () => ({ phase: 'ready', byId: Object.fromEntries(listed.map(id => [id, {}])) }) }, refresh: vi.fn(async () => {}) },
-    uiWorkspace: { openSession: vi.fn() },
     // Omit config form service so Deployment renders read-only.
     get: () => undefined,
   }
@@ -38,7 +38,7 @@ async function render(entry: Entry, props: Record<string, unknown>) {
 const serve = (warning: string | null = null) => vi.stubGlobal('fetch', vi.fn(async (url: string) => {
   const path = new URL(url, 'http://127.0.0.1').pathname.replace('/orchestrator/api/', '')
   if (path === 'overview') return Response.json({ problems: [], person: [], executor: { running: 0, queued: 0, maxWorkers: 3, idle: 0 }, flow: { triggers: 0, filtered: 0, judged: 0, accepted: 0, evaluating: 0 }, policyVersion: 'v' })
-  if (path === 'state') return Response.json({ orchestratorSessionId: 'master', masterId: 'master', frontSessionId: 'session-front',
+  if (path === 'state') return Response.json({ orchestratorSessionId: 'master', frontSessionId: 'session-front',
     frontBackWarning: warning, settings: SettingsSchema.parse({}), revisions: { policy: 0, eval: 0, executor: 0 }, sources: [], policy_version: 'v', health: {}, outgoing: [], load: { running: 0, queued: 0 },
     setup: { machine: { stateDir: '/srv/state', worktreeRoot: '/srv/state/worktrees', blockedCommands: [], promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }, problem: null, feishuProblem: null, accounts: null } })
   return Response.json({ error: 'unavailable' }, { status: 503 })
@@ -60,10 +60,18 @@ it('keeps the dispatcher in the background: the panel has no button that opens t
   const { ctx, main } = fixture(['master'])
   const view = await render(main, { t })
   const buttons = [...view.container.querySelectorAll('button')]
-  expect(buttons.some(item => item.textContent === zh.openMaster)).toBe(false)
-  expect(buttons.some(item => item.getAttribute('title') === zh.openMasterHint)).toBe(false)
-  expect(ctx.uiWorkspace.openSession).not.toHaveBeenCalled()
+  expect(buttons.some(item => /打开调度窗口|Open dispatcher window/.test(item.textContent ?? ''))).toBe(false)
+  expect(buttons.some(item => /调度窗口是后台值班|dispatcher window is a background/.test(item.getAttribute('title') ?? ''))).toBe(false)
+  expect(buttons.some(item => /打开 Session|Open Session/.test(item.textContent ?? ''))).toBe(false)
+  // The client plugin needs only slots and locale; it no longer injects sessions or the workspace.
+  expect(Object.keys(ctx)).not.toContain('uiWorkspace')
   view.dispose()
+})
+
+it('never imports or calls openSession / openKnownSession / uiWorkspace from client code', () => {
+  const dir = join(process.cwd(), 'src', 'client')
+  const code = readdirSync(dir).filter(name => /\.tsx?$/.test(name)).map(name => readFileSync(join(dir, name), 'utf8')).join('\n')
+  expect(code).not.toMatch(/openSession|openKnownSession|uiWorkspace|openMaster|sessionListNotReady|sessionNotListed/)
 })
 
 it('shows the state warning when a dispatcher id collided with the front conversation window', async () => {

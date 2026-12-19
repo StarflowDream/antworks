@@ -28,6 +28,7 @@ import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 import { ANSWER_MAX_CHARS, NOTE_MAX_CHARS, type TaskService, type TaskResult } from './task-service.ts'
+import { parseTranscriptQuery, readTranscript, TranscriptError, type TranscriptPersistence } from './transcript.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -45,8 +46,8 @@ export interface HttpHost {
   readonly machine: Machine
   /** 后台调度（orchestrator）窗口 id；不是主人的对话窗口。 */
   readonly orchestratorSessionId: string
-  /** @deprecated 兼容别名，等同 orchestratorSessionId；新调用方请读 orchestratorSessionId。 */
-  readonly masterId?: string
+  /** Host Session persistence used by the panel's read-only transcript viewer (service flush + read-only handles). */
+  readonly sessionPersistence: TranscriptPersistence
   /** 唯一面向主人的对话窗口 id；未配置时为空字符串。 */
   readonly frontSessionId: string
   /** 调度窗口 id 误撞 frontSessionId 并被拒绝时显示的警告。 */
@@ -106,6 +107,7 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   }
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
   if (error instanceof TaskRouteError) return [error.status, { error: error.message, code: error.code, ...error.current_state !== undefined ? { current_state: error.current_state } : {} }]
+  if (error instanceof TranscriptError) return [error.status, { error: error.message, code: error.code }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
   if (error instanceof SettingsConflict || error instanceof PromptConflict) return [409, { error: error.message }]
@@ -128,7 +130,7 @@ export function stateView(runtime: HttpHost) {
   const settings = runtime.store.settings()
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
-    orchestratorSessionId: runtime.orchestratorSessionId, masterId: runtime.orchestratorSessionId,
+    orchestratorSessionId: runtime.orchestratorSessionId,
     frontSessionId: runtime.frontSessionId, frontBackWarning: runtime.frontBackWarning ?? null,
     paused: settings.paused, health: runtime.health }
 }
@@ -150,7 +152,7 @@ function promptsView(runtime: HttpHost, revision: number | undefined, offset: nu
   // Each built-in part with the key of its text, which an override records as its base, and for the overrides shown whose
   // built-in text changed since, the text they were edited from when known.
   const parts = Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) }))
-  return { orchestratorSessionId: runtime.orchestratorSessionId, masterId: runtime.orchestratorSessionId,
+  return { orchestratorSessionId: runtime.orchestratorSessionId,
     current: shown, defaults: defaultPrompts(), sections: TEAM_SECTIONS, skillName: SKILL_NAME.source,
     builtin: Object.keys(sourceSkills), skillPrefix: SKILL_PREFIX, parts, defaultChanged: runtime.prompts.defaultChanged(shown.config),
     ...runtime.sessions.status(), ...runtime.prompts.history(offset) }
@@ -216,6 +218,8 @@ function routes(runtime: HttpHost): Routes {
       return ticketList(views(runtime), state, offset, limit)
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
+    // Read-only transcript viewer: whitelisted Session ids only, summarized by default, `full=1` is the explicit read.
+    'GET sessions/:id/transcript': ({ params, query }) => readTranscript(runtime, { sessionId: params.id, ...parseTranscriptQuery(query) }),
     // Every control route is a thin panel adapter over TaskService (actor 'panel': the click itself is the human action).
     'POST tickets/:id/retry': async ({ params }) => { const id = ticket(params.id); return taskOk(await runtime.taskService.retry({ ticket_id: id, actor: 'panel' })) },
     // Keep the literal stop-all path ahead of the ticket-id routes; it freezes the open snapshot and stops it through TaskService.

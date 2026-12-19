@@ -84,6 +84,12 @@ export function readMailbox(dir: string, recipient: string): MailRecord[] {
 
 export const localTriggerId = (recordId: string): string => key(SOURCE, recordId)
 
+/** The conversation root carried by a local Channel thread (`local:<recipient>:<root>`). */
+function threadRoot(thread: string, recipient: string): string {
+  const prefix = `${SOURCE}:${recipient}:`
+  return thread.startsWith(prefix) ? thread.slice(prefix.length) : ''
+}
+
 /**
  * 一条信箱消息 → 一个 Trigger。自己写的消息（from === 本人身份）不产生 Trigger。
  * `dir` 必须带上：出站回复按 channel.address.dir 定位信箱目录，不带就无法投递
@@ -103,7 +109,7 @@ export function localTrigger(record: MailRecord, recipient: string, me: string, 
     ...(record.re ? {} : { addressed: 'direct' as const }),
     at: record.ts,
     text: record.text ?? '',
-    channel: { source: SOURCE, thread: `${SOURCE}:${thread}`, address: { recipient, ...(dir ? { dir } : {}), message: record.id } },
+    channel: { source: SOURCE, thread: `${SOURCE}:${thread}`, address: { recipient, ...(dir ? { dir } : {}), message: record.id, root } },
     meta: { recipient, messageId: record.id, root, from: record.from ?? '' },
   }
 }
@@ -144,6 +150,8 @@ export const localKind: SourceKind<LocalConfig> = {
       const recipient = String(message.channel.address.recipient ?? '')
       const dir = String(message.channel.address.dir ?? '')
       if (!recipient || !dir) throw new Error('Missing local reply target')
+      // A reply belongs to the thread's original root; older queued addresses only carry the local thread key.
+      const root = String(message.channel.address.root ?? '') || threadRoot(String(message.channel.thread ?? ''), recipient)
       const file = mailboxFile(dir, recipient)
       if (!fs.existsSync(path.dirname(file))) return 'gone'
       if (fs.existsSync(file)) {
@@ -152,7 +160,7 @@ export const localKind: SourceKind<LocalConfig> = {
       }
       fs.appendFileSync(file, JSON.stringify({
         kind: 'msg', id: message.id, ts: new Date().toISOString(), from: 'dsh-superagent',
-        to: recipient, text: message.text, re: null, message: message.id,
+        to: recipient, text: message.text, re: root || null, message: message.id,
       }) + '\n', 'utf8')
       return 'sent'
     },
@@ -173,10 +181,8 @@ export const localKind: SourceKind<LocalConfig> = {
   },
   policy: {
     schema: z.object({
-      // 2026-12-11 本地适配：没有面板可点时，allowed 从环境变量 DSH_SUPERAGENT_LOCAL_ALLOWED 兜底
-      // （逗号分隔），否则默认空表 —— 空表的含义是「谁都不许发起工作」，Eval 会把每条都判 not_a_member。
-      allowed: z.array(z.object({ id: z.string(), name: z.string().optional() }).strict()).default(() => (process.env.DSH_SUPERAGENT_LOCAL_ALLOWED || '')
-        .split(',').map(s => s.trim()).filter(Boolean).map(id => ({ id }))),
+      // 默认空表：谁都不许发起工作（Eval 判 not_a_member）；成员只来自保存的 settings，不再读环境变量。
+      allowed: z.array(z.object({ id: z.string(), name: z.string().optional() }).strict()).default([]),
     }).strict(),
     fields: [
       { key: 'allowed', type: 'rows', label: { zh: '能发起工作的窗口/人', en: 'Who may originate work' },

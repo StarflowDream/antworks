@@ -50,7 +50,7 @@ describe('front control tools: surface', () => {
     const front = h.tools.get(FRONT)!
     for (const name of TOOLS) expect(front.has(name), name).toBe(true)
     expect([...front.keys()].filter(name => name.startsWith('superagent_')).sort()).toEqual(TOOLS.slice().sort())
-    expect([...h.tools.get(h.runtime.masterId)!.keys()].filter(name => name.startsWith('superagent_'))).toEqual([])
+    expect([...h.tools.get(h.runtime.orchestratorSessionId)!.keys()].filter(name => name.startsWith('superagent_'))).toEqual([])
     const accepted = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
     expect([...h.tools.get(accepted.sessionId)!.keys()].filter(name => name.startsWith('superagent_'))).toEqual([])
     await h.controller.create({ sessionId: 'session-other', agentPreset: 'standard' })

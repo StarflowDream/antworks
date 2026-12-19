@@ -28,9 +28,6 @@ export const Config = s.object({
   // 调度窗口不是主人的对话窗口；改这一个字段需要重启 dsh-superagent（非 volatile）。
   orchestratorSessionId: s.string().pattern(/^$|^[A-Za-z0-9][A-Za-z0-9._:-]{0,200}$/).default('')
     .description('Session id of the background orchestrator (dispatcher) window. This is not the human-facing chat window; empty keeps the generated orchestrator-<hash>. Restart required.'),
-  // 2026-12-15 本地加，2026-12-17 保留为兼容别名：masterSessionId 指调度窗口，不是对话窗口。
-  masterSessionId: s.string().pattern(/^$|^[A-Za-z0-9][A-Za-z0-9._:-]{0,200}$/).default('')
-    .description('Deprecated alias of orchestratorSessionId: the background dispatcher window, not the human chat window. Use orchestratorSessionId. Restart required.'),
   // 2026-12-17 本地加：唯一面向主人的对话窗口。只是标记，绝不用于替换调度窗口或接管预设；留空 = 未固定。
   frontSessionId: s.string().pattern(/^$|^[A-Za-z0-9][A-Za-z0-9._:-]{0,200}$/).default('')
     .description('Session id of the single human-facing conversation window. Never adopted as the orchestrator or given the router preset; empty leaves it unset. Restart required.'),
@@ -40,8 +37,6 @@ export interface Machine {
   stateDir: string
   /** 后台调度（orchestrator）窗口 id；留空时由 runtime 自动生成 orchestrator-<hash>。 */
   orchestratorSessionId?: string
-  /** @deprecated 兼容旧配置的别名，指的是调度窗口而非对话窗口；新配置请用 orchestratorSessionId。 */
-  masterSessionId?: string
   /** 唯一面向主人的对话窗口 id；仅是标记，不参与调度窗口选择。 */
   frontSessionId?: string
   promptMaxChars: Volatile<number>
@@ -58,16 +53,12 @@ const MOVED: Record<string, string> = {
 export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
-  const { stateDir, orchestratorSessionId, masterSessionId, frontSessionId, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
-  const canonical = (orchestratorSessionId ?? '').trim(), legacy = (masterSessionId ?? '').trim(), front = (frontSessionId ?? '').trim()
-  if (canonical && legacy && canonical !== legacy) {
-    throw new Error('dsh-superagent configuration sets orchestratorSessionId and its deprecated alias masterSessionId to different ids; keep only orchestratorSessionId')
-  }
-  const orchestrator = canonical || legacy
+  const { stateDir, orchestratorSessionId, frontSessionId, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
+  const orchestrator = (orchestratorSessionId ?? '').trim(), front = (frontSessionId ?? '').trim()
   if (front && orchestrator === front) {
-    throw new Error(`dsh-superagent frontSessionId (${front}) is the human-facing conversation window and cannot also be the dispatcher window (orchestratorSessionId/masterSessionId); leave the dispatcher unset to keep the generated orchestrator-<hash>`)
+    throw new Error(`dsh-superagent frontSessionId (${front}) is the human-facing conversation window and cannot also be the dispatcher window (orchestratorSessionId); leave the dispatcher unset to keep the generated orchestrator-<hash>`)
   }
-  return { stateDir, ...(orchestrator ? { orchestratorSessionId: orchestrator } : {}), ...(legacy && !canonical ? { masterSessionId: legacy } : {}),
+  return { stateDir, ...(orchestrator ? { orchestratorSessionId: orchestrator } : {}),
     ...(front ? { frontSessionId: front } : {}), promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
 

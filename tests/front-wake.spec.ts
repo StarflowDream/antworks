@@ -36,7 +36,7 @@ describe('conversation-window wake-up through FrontBridge', () => {
     await h.runtime.bridge.pump()
     expect(forSession(h, FRONT)).toEqual([])
     expect(front.status).toBe('idle')
-    expect(forSession(h, h.runtime.masterId).length).toBeGreaterThanOrEqual(2)
+    expect(forSession(h, h.runtime.orchestratorSessionId).length).toBeGreaterThanOrEqual(2)
 
     // A must report while the front Agent is running: fold and schedule only, never call followup.
     front.status = 'running'
@@ -68,16 +68,16 @@ describe('conversation-window wake-up through FrontBridge', () => {
     expect(wake.host_message_id).toBe(call!.id)
 
     // The dispatcher still receives its structured ready relay.
-    const master = forSession(h, h.runtime.masterId)
+    const master = forSession(h, h.runtime.orchestratorSessionId)
     expect(master.some(item => { try { const parsed = JSON.parse(item.text); return parsed.kind === 'worker_report' && parsed.state === 'ready' } catch { return false } })).toBe(true)
 
     // Re-sending an already consumed digest and re-enqueueing an already delivered relay add nothing.
     h.runtime.sessions.relay('retry:test', JSON.stringify({ kind: 'worker_report', ticket: { ticket_id: ticket.id, title: ticket.title }, state: 'ready', summary: '重复' }))
-    const beforeMaster = forSession(h, h.runtime.masterId).length
+    const beforeMaster = forSession(h, h.runtime.orchestratorSessionId).length
     h.runtime.sessions.relay('retry:test', JSON.stringify({ kind: 'worker_report', ticket: { ticket_id: ticket.id, title: ticket.title }, state: 'ready', summary: '重复' }))
     await h.runtime.bridge.pump()
     expect(forSession(h, FRONT)).toHaveLength(1)
-    expect(forSession(h, h.runtime.masterId)).toHaveLength(beforeMaster + 1)
+    expect(forSession(h, h.runtime.orchestratorSessionId)).toHaveLength(beforeMaster + 1)
     expect(digests(h).every(item => item.sessionId === FRONT)).toBe(true)
   })
 
@@ -112,7 +112,7 @@ describe('conversation-window wake-up through FrontBridge', () => {
     expect(h.runtime.store.tickets.get(ticket.id)?.attention?.question).toBe('要保留旧接口吗？')
 
     // The dispatcher keeps its structured worker_attention relay; only the front session gets the digest.
-    const master = forSession(h, h.runtime.masterId)
+    const master = forSession(h, h.runtime.orchestratorSessionId)
     expect(master.some(item => { try { return JSON.parse(item.text).kind === 'worker_attention' } catch { return false } })).toBe(true)
     expect(digests(h).map(item => item.sessionId)).toEqual([FRONT])
     expect(forSession(h, sessionId).some(item => item.text.includes('【Superagent 待处理事项】'))).toBe(false)
@@ -129,7 +129,7 @@ describe('conversation-window wake-up through FrontBridge', () => {
     expect(h.runtime.store.bridge.listWakes('front')[0]).toMatchObject({ status: 'scheduled', attempts: 0, last_error: 'front_unavailable' })
     expect(h.runtime.health.front).toMatchObject({ state: 'error', detail: expect.stringContaining('front_unavailable') })
     expect(h.runtime.store.bridge.listNotices('front').find(item => item.topic_kind === 'status')).toMatchObject({ state: 'pending', must_wake: true })
-    expect(forSession(h, h.runtime.masterId).some(item => { try { return JSON.parse(item.text).state === 'ready' } catch { return false } })).toBe(true)
+    expect(forSession(h, h.runtime.orchestratorSessionId).some(item => { try { return JSON.parse(item.text).state === 'ready' } catch { return false } })).toBe(true)
     expect(h.runtime.store.db.prepare("SELECT COUNT(*) AS n FROM effect WHERE kind = 'front'").get()).toEqual({ n: 0 })
     await h.stop(); h = undefined
 
@@ -140,7 +140,7 @@ describe('conversation-window wake-up through FrontBridge', () => {
     expect(digests(h)).toEqual([])
     expect(h.runtime.store.bridge.listWakes('front')[0]).toMatchObject({ status: 'scheduled', attempts: 0, last_error: 'front_unavailable' })
     expect(h.runtime.health.front).toMatchObject({ state: 'error', detail: expect.stringContaining('front_unavailable') })
-    expect(forSession(h, h.runtime.masterId).some(item => { try { const parsed = JSON.parse(item.text); return parsed.kind === 'worker_report' && parsed.state === 'ready' } catch { return false } })).toBe(true)
+    expect(forSession(h, h.runtime.orchestratorSessionId).some(item => { try { const parsed = JSON.parse(item.text); return parsed.kind === 'worker_report' && parsed.state === 'ready' } catch { return false } })).toBe(true)
   })
 
   it('retires and never replays a legacy pending front effect stored by an earlier version', async () => {

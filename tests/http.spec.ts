@@ -97,7 +97,7 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
   expect(saves).toEqual([])
 })
 
-it('exposes the dispatcher and front window ids separately, keeping masterId as a compatibility alias', async () => {
+it('exposes the dispatcher and front window ids separately without the removed masterId alias', async () => {
   const base = {
     store: { settings: () => SettingsSchema.parse({}), tickets: { open: () => [] } },
     executor: { activeCount: () => 0 },
@@ -107,8 +107,10 @@ it('exposes the dispatcher and front window ids separately, keeping masterId as 
     configured: () => false,
   }
   const ok = serve({ ...base, orchestratorSessionId: 'orchestrator-generated', frontSessionId: 'session-front' })
-  expect((await ok('GET', 'state')).body).toMatchObject({ orchestratorSessionId: 'orchestrator-generated',
-    masterId: 'orchestrator-generated', frontSessionId: 'session-front', frontBackWarning: null })
+  const state = (await ok('GET', 'state')).body
+  expect(state).toMatchObject({ orchestratorSessionId: 'orchestrator-generated',
+    frontSessionId: 'session-front', frontBackWarning: null })
+  expect(state).not.toHaveProperty('masterId')
   // A dispatcher id that collided with the front window is refused and the visible warning travels with the state.
   const refused = serve({ ...base, orchestratorSessionId: 'orchestrator-generated', frontSessionId: 'session-front',
     frontBackWarning: 'Ignoring dispatcher session id session-front' })

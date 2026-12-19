@@ -1,14 +1,14 @@
-/** Ticket detail page: stage and actions, Mandate details, undelivered/delivered Inputs, subscribed Threads, and Assignments. */
-import { useState, type ReactNode } from 'react'
-import { ApiError, usePoll, type TicketPageView } from './api.ts'
-import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
+/** Ticket detail page: stage and actions, Mandate details, note, read-only transcript, Inputs, Threads, and Assignments. */
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { ApiError, usePoll, type TicketPageView, type TranscriptEntryView } from './api.ts'
+import { Button, DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
 import { decisionMark, reportDot, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
 import { settingsRoute } from './route.ts'
 import { Earlier, ThreadLine, automatedRuns } from './rows.tsx'
-import { actorName, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
+import { actorName, errorText, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
 import { ActionLink, ConfirmButton, ExternalLink, Hint, KeyValues, LabelValue, LoadState, MarkdownLite, PageHead, Section,
-  StageMark, When } from './widgets.tsx'
+  LoadMore, StageMark, When } from './widgets.tsx'
 
 type Input = TicketPageView['inputs'][number]
 function InputLine({ input, earlier = [] }: { input: Input; earlier?: { id: string; at: string; preview: string }[] }) {
@@ -62,6 +62,139 @@ function Assignments({ ticket }: { ticket: TicketPageView }) {
       </div>
     </div>
   </li>)}</ul>
+}
+
+const ROLE_KEYS = { user: 'transcriptRole.user', assistant: 'transcriptRole.assistant', tool: 'transcriptRole.tool' } as const
+const STATUS_KEYS = { ok: 'transcriptStatus.ok', error: 'transcriptStatus.error', interrupted: 'transcriptStatus.interrupted' } as const
+
+/**
+ * Read-only transcript of the Ticket's worker Session. The first page is fetched once per Session (and on explicit
+ * refresh/load more) — never polled, because each read is a host-wide persistence flush. Summaries load by default;
+ * opening one entry fetches only that entry with `full=1`, the explicit second operation. No Session is opened.
+ */
+function TranscriptSection({ sessionId }: { sessionId: string | undefined }) {
+  const { t, call, notify } = usePanel()
+  const [entries, setEntries] = useState<TranscriptEntryView[]>([])
+  const [nextAfter, setNextAfter] = useState<number | null>(null)
+  const [loaded, setLoaded] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<Error>()
+  const [expanded, setExpanded] = useState<Record<number, string>>({})
+  const [busySeq, setBusySeq] = useState<number | null>(null)
+  const latest = useRef(0)
+
+  const loadPage = async (after: number, replace: boolean) => {
+    if (!sessionId) return
+    const request = ++latest.current
+    setLoading(true)
+    setError(undefined)
+    try {
+      const page = await call('GET sessions/:id/transcript', { id: sessionId, query: { after, limit: 50 } })
+      if (request !== latest.current) return
+      setEntries(previous => replace ? page.entries : [...previous, ...page.entries])
+      setNextAfter(page.has_more ? page.next_after : null)
+    } catch (failure) {
+      if (request === latest.current) setError(failure instanceof Error ? failure : new Error(String(failure)))
+    } finally {
+      if (request === latest.current) { setLoading(false); setLoaded(true) }
+    }
+  }
+  // Fetch only when the worker Session changes (plus explicit refresh / load more); the Ticket's own poll never re-reads.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    latest.current++
+    setEntries([]); setNextAfter(null); setExpanded({}); setError(undefined); setLoaded(false)
+    if (sessionId) void loadPage(0, true)
+    else setLoaded(true)
+  }, [sessionId])
+  const refresh = () => { setEntries([]); setNextAfter(null); setExpanded({}); void loadPage(0, true) }
+  const toggle = async (entry: TranscriptEntryView) => {
+    if (Object.hasOwn(expanded, entry.seq)) {
+      setExpanded(previous => { const next = { ...previous }; delete next[entry.seq]; return next })
+      return
+    }
+    if (entry.full !== undefined) { setExpanded(previous => ({ ...previous, [entry.seq]: entry.full ?? '' })); return }
+    if (!sessionId) return
+    setBusySeq(entry.seq)
+    try {
+      // The explicit full read: only the clicked raw event, not the whole Session.
+      const page = await call('GET sessions/:id/transcript', { id: sessionId, query: { after: entry.seq, limit: 1, full: 1 } })
+      const complete = page.entries.find(item => item.seq === entry.seq)
+      setExpanded(previous => ({ ...previous, [entry.seq]: complete?.full ?? complete?.summary ?? '' }))
+    } catch (failure) { notify(errorText(failure)) } finally { setBusySeq(null) }
+  }
+  const expandable = (entry: TranscriptEntryView) => entry.truncated || entry.full !== undefined
+  const summaryOf = (entry: TranscriptEntryView): string => {
+    if (entry.kind !== 'message') return ''
+    return entry.summary || (entry.tool_names?.length ? t('transcriptToolCall', { tool: entry.tool_names.join(t('listSeparator')) }) : t('empty'))
+  }
+  const statusTag = (entry: TranscriptEntryView) => {
+    const status = entry.status ?? 'ok'
+    if (entry.kind === 'tool-call') return t('transcriptToolCall', { tool: entry.tool ?? t('empty') })
+    return entry.tool ? t('transcriptToolResult', { tool: entry.tool, status: t(STATUS_KEYS[status]) })
+      : t('transcriptToolResultUnknown', { status: t(STATUS_KEYS[status]) })
+  }
+  return <Section title={t('transcript')} count={loaded && entries.length ? entries.length : undefined} icon="message"
+    action={<Button variant="ghost" size="sm" icon={<Icon name="refresh" size={14} />} disabled={loading || !sessionId}
+      onClick={refresh}>{t('transcriptRefresh')}</Button>}>
+    <Hint>{t('transcriptHint')}</Hint>
+    {!sessionId && <Hint>{t('transcriptNoSession')}</Hint>}
+    {error && <LoadState error={error} loading={false} />}
+    {sessionId && loading && !entries.length && <Hint>{t('loading')}</Hint>}
+    {sessionId && loaded && !error && !entries.length && <Hint>{t('transcriptEmpty')}</Hint>}
+    {entries.length > 0 && <ul className="dt-list">{entries.map(entry => {
+      const open = Object.hasOwn(expanded, entry.seq)
+      const status = entry.status ?? 'ok'
+      return <li key={entry.seq} className="dt-row">
+        <Dot state={entry.role === 'user' ? 'idle' : status === 'error' ? 'error' : status === 'interrupted' ? 'warning' : 'done'} />
+        <div className="dt-row-main">
+          <div className="dt-row-title">
+            <span>{t(ROLE_KEYS[entry.role])}</span>
+            {entry.kind !== 'message' && <Tag tone={entry.kind === 'tool-result' && status === 'error' ? 'danger' : 'neutral'}>{statusTag(entry)}</Tag>}
+            {status === 'interrupted' && entry.kind === 'message' && <Tag tone="warning">{t('transcriptStatus.interrupted')}</Tag>}
+          </div>
+          {entry.kind === 'message' && <div className="dt-event-text">{summaryOf(entry)}</div>}
+          {expandable(entry) && <button type="button" className="dt-textlink dt-more" aria-expanded={open} disabled={busySeq === entry.seq}
+            onClick={() => { void toggle(entry) }}>{open ? t('collapse') : t('expand')}</button>}
+          {open && <pre className="dt-pre">{expanded[entry.seq] ?? ''}</pre>}
+          <div className="dt-row-meta"><When at={entry.time} />
+            {entry.truncated && <span>{t('transcriptChars', { chars: entry.chars })}</span>}
+            {entry.kind === 'message' && entry.tool_names?.length ? <span>{entry.tool_names.join(t('listSeparator'))}</span> : null}
+          </div>
+        </div>
+      </li>
+    })}</ul>}
+    {nextAfter !== null && <LoadMore onMore={() => { void loadPage(nextAfter, false) }} />}
+  </Section>
+}
+
+/** Structured note: posts to the TaskService note command, which appends a note Input that wakes a running worker. */
+function NoteForm({ id, reload }: { id: string; reload: () => Promise<void> }) {
+  const { t, call, notify } = usePanel()
+  const [text, setText] = useState('')
+  const [busy, setBusy] = useState(false)
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    const body = text.trim()
+    if (!body || busy) return
+    setBusy(true)
+    try {
+      await call('POST tickets/:id/note', { id, body: { text: body } })
+      setText('')
+      notify(t('noteSent'))
+      await reload()
+    } catch (failure) { notify(errorText(failure)) } finally { setBusy(false) }
+  }
+  return <Section title={t('noteTitle')} icon="inbox">
+    <Hint>{t('noteHint')}</Hint>
+    <form onSubmit={submit}>
+      <textarea className="dt-textarea" rows={3} maxLength={4000} aria-label={t('noteLabel')} placeholder={t('notePlaceholder')}
+        value={text} onChange={event => setText(event.target.value)} />
+      <div className="dt-actions" style={{ marginTop: 8, justifyContent: 'flex-end' }}>
+        <Button variant="primary" type="submit" disabled={busy || !text.trim()}>{t('noteSubmit')}</Button>
+      </div>
+    </form>
+  </Section>
 }
 function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: string }) {
   const { t, navigate } = usePanel()
@@ -123,6 +256,7 @@ export function TicketPage({ id }: { id: string }) {
     return reason ? t('endedAt', { time, outcome, reason }) : t('endedAtShort', { time, outcome })
   })()
   const channel = data.channels[0]
+  const transcriptSession = data.assignments.findLast(item => item.ref)?.ref
   return <>
     <PageHead title={data.title}>
       {opening?.url && <ActionLink href={opening.url}>{t('openThread', { source: valueLabel(t, 'source', opening.source) })}</ActionLink>}
@@ -151,6 +285,8 @@ export function TicketPage({ id }: { id: string }) {
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
     <MandateDetails ticket={data} actor={actor} />
+    {!data.ended && <NoteForm id={data.id} reload={reload} />}
+    <TranscriptSection sessionId={transcriptSession} />
     {undelivered.length > 0 && <Section title={t('undeliveredInputs')} count={undelivered.length}>
       <Hint>{data.deliveryError ? t('inputRetryHint') : data.paused ? t('inputPausedHint') : t('inputWaitingHint')}</Hint>
       <InputList inputs={undelivered} />

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { Api, ApiResponse, RouteParams } from '../../src/app/api.ts'
+import type { TranscriptEntry } from '../../src/app/transcript.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
   environmentSection, policySection, promptParts } from '../../src/app/prompts.ts'
 import type { DroppedReply, HistoryView, Problem, PromptsView, SetupView, SourceStatusRow, SourceView, StateView, ThreadPageView,
@@ -108,6 +109,10 @@ export interface PanelServer {
   opened: string[]
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
+  /** Persisted transcripts keyed by Session id; each entry carries its complete `full` text and is stripped for summary reads. */
+  transcripts: Record<string, TranscriptEntry[]>
+  /** Test-only page cap so paging can be exercised without hundreds of entries. */
+  transcriptLimit?: number
 }
 export let server: PanelServer
 
@@ -159,7 +164,7 @@ function sourceStatuses(): SourceStatusRow[] {
 }
 const stateView = (): StateView => ({
   setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
-  orchestratorSessionId: 'master', masterId: 'master', frontSessionId: 'session-front', frontBackWarning: null,
+  orchestratorSessionId: 'master', frontSessionId: 'session-front', frontBackWarning: null,
   paused: server.settings.paused,
   // The panel does not read health; the service script does.
   health: {},
@@ -215,7 +220,7 @@ const ticketDetail = (): TicketPageView => ({
   channels: [{ source: 'feishu', url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_1', label: { zh: '飞书消息',
     en: 'Feishu message' } },
     { source: 'github', url: 'https://github.com/acme/widgets/issues/42', label: { zh: 'GitHub #42', en: 'GitHub #42' } }],
-  assignments: [{ id: 'a1', state: 'running', createdAt: '2026-09-22T00:00:00Z',
+  assignments: [{ id: 'a1', state: 'running', createdAt: '2026-09-22T00:00:00Z', ref: 'worker-t1',
     startedAt: '2026-09-22T00:01:00Z',
     report: { state: 'progress', summary: 'working', at: '2026-09-22T00:02:00Z' } }],
   inputs: [{ id: 'i1', kind: 'trigger', triggerId: 'e2', at: '2026-09-22T00:03:00Z', delivered: false,
@@ -249,11 +254,20 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    transcripts: { 'worker-t1': [
+      { seq: 0, time: '2026-09-22T00:01:00Z', role: 'user', kind: 'message', summary: '请修复登录页回归', truncated: false, chars: 8, full: '请修复登录页回归' },
+      { seq: 1, time: '2026-09-22T00:01:30Z', role: 'assistant', kind: 'message', summary: '我先查看登录页的实现，然后…', truncated: true, chars: 300,
+        tool_names: ['read_file'], full: '我先查看登录页的实现，然后给出完整修复方案与测试结论。' },
+      { seq: 2, time: '2026-09-22T00:01:31Z', role: 'assistant', kind: 'tool-call', summary: '', truncated: true, chars: 42, tool: 'read_file',
+        call_id: 'call-1', full: '{"path":"src/login.ts"}' },
+      { seq: 3, time: '2026-09-22T00:01:32Z', role: 'tool', kind: 'tool-result', summary: '', truncated: true, chars: 30, tool: 'read_file',
+        call_id: 'call-1', status: 'ok', full: '登录页源码（完整输出）' },
+    ] },
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', repositories: ['acme/widgets'], agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
     settings, revisions: { policy: 3, eval: 1, executor: 0 },
-  prompts: { orchestratorSessionId: 'master', masterId: 'master', sections: TEAM_SECTIONS, skillName: SKILL_NAME.source, builtin: ['feishu', 'github'],
+  prompts: { orchestratorSessionId: 'master', sections: TEAM_SECTIONS, skillName: SKILL_NAME.source, builtin: ['feishu', 'github'],
       skillPrefix: SKILL_PREFIX, revision: 0, current: { ...defaults, config: defaultPrompts() },
       defaults: defaultPrompts(), parts: Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) })),
       defaultChanged: [], revisions: [{ ...defaults, changed: [] }], sessions: [], notificationPending: false, next_offset: null },
@@ -328,6 +342,25 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => page(server.tickets[query.state === 'ended' ? 'ended'
     : 'open']) },
   'GET tickets/:id': { answer: ({ params }) => server.ticketDetails[params.id] ?? refuse(404, 'Ticket not found') },
+  'GET sessions/:id/transcript': { query: ['after', 'limit', 'full'], answer: ({ params, query }) => {
+    const source = server.transcripts[params.id]
+    if (!source) return refuse(404, `Session ${params.id} is not a dispatcher or worker Session of this Superagent`, { code: 'session_not_found' })
+    const after = Number(query.after ?? '0')
+    const limit = Math.min(Number(query.limit ?? '50'), server.transcriptLimit ?? 200)
+    const full = query.full === '1'
+    const remaining = source.filter(entry => entry.seq >= after)
+    const sliced = remaining.slice(0, limit)
+    const entries = sliced.map(entry => {
+      if (full) return entry
+      const { full: _complete, ...summary } = entry
+      return summary
+    })
+    const worker = params.id.startsWith('worker-')
+    return { session_id: params.id, owner: worker ? 'worker' as const : 'orchestrator' as const,
+      ...worker ? { ticket_id: params.id.slice('worker-'.length) } : {},
+      full, after, limit, entries, next_after: sliced.length ? sliced.at(-1)!.seq + 1 : after,
+      has_more: remaining.length > limit, scanned: sliced.length, generated_at: '2026-09-22T00:02:00Z' }
+  } },
   'POST tickets/:id/retry': { answer: ({ params }) => {
     const ticket = ticketOf(params.id)
     if (!ticket) return refuse(404, 'Ticket not found')

@@ -137,8 +137,6 @@ export class Runtime extends Service implements SourceHost {
   private readonly skillPolicy: SkillPolicy
   /** 后台调度窗口（orchestrator）id，旧称 main Session / masterId。它不是主人的对话窗口。 */
   readonly orchestratorSessionId: string
-  /** @deprecated 兼容别名，等同 orchestratorSessionId（调度窗口，不是对话窗口）；新代码请用 orchestratorSessionId。 */
-  get masterId(): string { return this.orchestratorSessionId }
   /** 唯一面向主人的对话窗口 id（默认空）；只做标记与展示，绝不被 adopt 为调度窗口或 ROUTER_PRESET。 */
   readonly frontSessionId: string
   /** 调度窗口 id 误撞 frontSessionId 时，被拒绝并退回自动生成的可见警告。 */
@@ -179,8 +177,7 @@ export class Runtime extends Service implements SourceHost {
       store.set(KV.runtime.frontSessionId, frontSessionId)
       const choice = pickMasterSessionId({
         fallback,
-        configured: machine.orchestratorSessionId ?? machine.masterSessionId,
-        env: process.env.DSH_SUPERAGENT_MASTER_SESSION_ID,
+        configured: machine.orchestratorSessionId,
         stored: store.get(KV.runtime.masterId),
         frontSessionId,
       })
@@ -349,7 +346,8 @@ export class Runtime extends Service implements SourceHost {
   private httpHost(): HttpHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, orchestratorSessionId, frontSessionId, ready, sourceLinks, setup, passes } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, orchestratorSessionId, masterId: orchestratorSessionId,
+    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, orchestratorSessionId,
+      sessionPersistence: this.ctx.sessionPersistence,
       frontSessionId, ...(this.frontBackWarning ? { frontBackWarning: this.frontBackWarning } : {}), ready, sourceLinks, taskService: this.taskService,
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },

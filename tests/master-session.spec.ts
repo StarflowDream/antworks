@@ -13,19 +13,29 @@ describe('pickMasterSessionId', () => {
       .toEqual({ id: 'session-existing-window', adoptExisting: true })
   })
 
-  it('lets config win over env and stored; env wins over stored', () => {
-    expect(pickMasterSessionId({ fallback, configured: 'session-config', env: 'session-env', stored: 'session-stored' }))
+  it('lets config win over stored, and uses the stored id when nothing is configured', () => {
+    expect(pickMasterSessionId({ fallback, configured: 'session-config', stored: 'session-stored' }))
       .toEqual({ id: 'session-config', adoptExisting: true })
-    expect(pickMasterSessionId({ fallback, env: 'session-env', stored: 'session-stored' }))
-      .toEqual({ id: 'session-env', adoptExisting: true })
     expect(pickMasterSessionId({ fallback, stored: 'session-stored' }))
       .toEqual({ id: 'session-stored', adoptExisting: true })
   })
 
+  it('ignores DSH_SUPERAGENT_MASTER_SESSION_ID: only config, the stored KV id and the fallback choose the dispatcher', () => {
+    const previous = process.env.DSH_SUPERAGENT_MASTER_SESSION_ID
+    process.env.DSH_SUPERAGENT_MASTER_SESSION_ID = 'session-env'
+    try {
+      expect(pickMasterSessionId({ fallback })).toEqual({ id: fallback, adoptExisting: false })
+      expect(pickMasterSessionId({ fallback, stored: 'session-stored' })).toEqual({ id: 'session-stored', adoptExisting: true })
+    } finally {
+      if (previous === undefined) delete process.env.DSH_SUPERAGENT_MASTER_SESSION_ID
+      else process.env.DSH_SUPERAGENT_MASTER_SESSION_ID = previous
+    }
+  })
+
   it('trims whitespace and ignores blank overrides', () => {
-    expect(pickMasterSessionId({ fallback, configured: '  session-trim  ', env: '   ' }))
+    expect(pickMasterSessionId({ fallback, configured: '  session-trim  ', stored: '   ' }))
       .toEqual({ id: 'session-trim', adoptExisting: true })
-    expect(pickMasterSessionId({ fallback, configured: '   ', env: '  ', stored: '  ' }))
+    expect(pickMasterSessionId({ fallback, configured: '   ', stored: '  ' }))
       .toEqual({ id: fallback, adoptExisting: false })
   })
 
@@ -34,18 +44,16 @@ describe('pickMasterSessionId', () => {
     expect(pickMasterSessionId({ fallback, configured: fallback })).toEqual({ id: fallback, adoptExisting: false })
   })
 
-  it('never selects the front conversation window as the orchestrator, whichever source names it', () => {
+  it('never selects the front conversation window as the orchestrator, whether configured or stored', () => {
     const front = 'session-front'
     expect(pickMasterSessionId({ fallback, configured: front, frontSessionId: front }))
-      .toEqual({ id: fallback, adoptExisting: false, rejectedFrontId: front })
-    expect(pickMasterSessionId({ fallback, env: front, frontSessionId: front }))
       .toEqual({ id: fallback, adoptExisting: false, rejectedFrontId: front })
     expect(pickMasterSessionId({ fallback, stored: front, frontSessionId: front }))
       .toEqual({ id: fallback, adoptExisting: false, rejectedFrontId: front })
     // Marking a front window without choosing a dispatcher keeps the generated dispatcher.
     expect(pickMasterSessionId({ fallback, frontSessionId: front })).toEqual({ id: fallback, adoptExisting: false })
     // A valid dispatcher is still adopted even when another source tries the front window.
-    expect(pickMasterSessionId({ fallback, configured: 'session-orchestrator', env: front, stored: front, frontSessionId: front }))
+    expect(pickMasterSessionId({ fallback, configured: 'session-orchestrator', stored: front, frontSessionId: front }))
       .toEqual({ id: 'session-orchestrator', adoptExisting: true })
   })
 })

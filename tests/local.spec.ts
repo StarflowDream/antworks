@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { localKind, localTrigger, localTriggerId, mailboxFile, pollOnce, readMailbox, watchLocal, type LocalConfig } from '../src/sources/local.ts'
 import { record } from '../src/kv.ts'
+import { allowedSender, SettingsSchema } from '../src/policy.ts'
 
 function tmp(): string {
   return mkdtempSync(join(tmpdir(), 'local-source-'))
@@ -26,6 +27,7 @@ describe('local source', () => {
     expect(trigger!.addressed).toBe('direct')
     expect(trigger!.meta.recipient).toBe('night')
     expect(trigger!.channel!.address.dir).toBe('/mail')
+    expect(trigger!.channel!.address.root).toBe('msg-1')
   })
 
   it('回复消息进同一个线程，且不再标记为直接点名', () => {
@@ -101,7 +103,10 @@ describe('local source', () => {
       const send = localKind.channel!.send
       const message = { id: 'out-e2e', text: '在', channel: received[0]!.channel }
       expect(await send({} as never, message as unknown as Parameters<typeof send>[1])).toBe('sent')
-      expect(readMailbox(dir, 'night').filter(r => r.id === 'out-e2e')).toHaveLength(1)
+      const out = readMailbox(dir, 'night').filter(r => r.id === 'out-e2e')
+      expect(out).toHaveLength(1)
+      // The reply belongs to the original root, so thread context and later replies stay in one conversation.
+      expect(out[0]!.re).toBe('msg-e2e')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -120,6 +125,8 @@ describe('local source', () => {
       expect(await send({} as never, message)).toBe('sent')
       const rows = readMailbox(dir, 'night')
       expect(rows.filter(r => r.id === 'out-1')).toHaveLength(1)
+      // Older queued addresses without an explicit root still resolve it from the local thread key.
+      expect(rows.find(r => r.id === 'out-1')!.re).toBe('msg-a')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -129,6 +136,22 @@ describe('local source', () => {
     const scope = localKind.scope!
     expect(scope({ meta: { recipient: 'night' } }, { ...CONFIG })?.listened).toBe(true)
     expect(scope({ meta: { recipient: 'someone' } }, { ...CONFIG })?.listened).toBe(false)
+  })
+
+  it('takes local policy members only from saved settings, never from DSH_SUPERAGENT_LOCAL_ALLOWED', () => {
+    const previous = process.env.DSH_SUPERAGENT_LOCAL_ALLOWED
+    process.env.DSH_SUPERAGENT_LOCAL_ALLOWED = 'day,night'
+    try {
+      const empty = localKind.policy!.schema.parse({}) as { allowed: unknown[] }
+      expect(empty.allowed).toEqual([])
+      const settings = SettingsSchema.parse({ policy: { sources: { local: { allowed: [] } } } })
+      expect(allowedSender(settings, { source: 'local', id: 'day' })).toBeUndefined()
+      const listed = SettingsSchema.parse({ policy: { sources: { local: { allowed: [{ id: 'day' }] } } } })
+      expect(allowedSender(listed, { source: 'local', id: 'day' })).toEqual({ id: 'day' })
+    } finally {
+      if (previous === undefined) delete process.env.DSH_SUPERAGENT_LOCAL_ALLOWED
+      else process.env.DSH_SUPERAGENT_LOCAL_ALLOWED = previous
+    }
   })
 })
 

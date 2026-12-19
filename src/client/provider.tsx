@@ -12,7 +12,6 @@ export interface PanelContext {
   navigate: (route: Route, replace?: boolean) => void
   back: () => void
   backLabel: string
-  openSession: (sessionId: string) => Promise<void>
   notify: (text: string) => void
   restart: () => void
 }
@@ -70,9 +69,8 @@ function Toast({ text, onDone, holdMs = 3000 }: { text: string; onDone: () => vo
     document.body)
 }
 const stay = () => {}
-const noSession = async () => {}
-export function PanelProvider({ t, interval = 5000, openSession = noSession, navigate = stay, back = stay, backLabel = '', children }: {
-  t: T; interval?: number; openSession?: (sessionId: string) => Promise<void>; navigate?: PanelContext['navigate']; back?: () => void
+export function PanelProvider({ t, interval = 5000, navigate = stay, back = stay, backLabel = '', children }: {
+  t: T; interval?: number; navigate?: PanelContext['navigate']; back?: () => void
   backLabel?: string
   children: ReactNode
 }) {
@@ -96,8 +94,7 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, nav
     const timer = setTimeout(() => setRestarting(undefined), 30_000)
     return () => clearTimeout(timer)
   }, [restarting])
-  const context = useMemo(() => ({ t, call, navigate, back, backLabel, openSession, notify, restart }), [t, call, navigate, back, backLabel,
-    openSession, notify, restart])
+  const context = useMemo(() => ({ t, call, navigate, back, backLabel, notify, restart }), [t, call, navigate, back, backLabel, notify, restart])
   const data = useMemo(() => ({ state, error, reload, setup: state?.setup, running: state?.load.running ?? 0, restarts }), [state, error,
     reload, restarts])
   return <Panel.Provider value={context}><PanelState.Provider value={data}>

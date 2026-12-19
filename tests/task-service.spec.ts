@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { frontKind, FRONT_OWNER_ID, FRONT_SOURCE } from '../src/sources/front.ts'
 import { localTrigger, mailboxFile } from '../src/sources/local.ts'
+import { NOTE_MAX_CHARS } from '../src/app/task-service.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 const FRONT = 'session-front-task'
@@ -139,7 +140,7 @@ describe('TaskService.submit and the front Source', () => {
     // Worker asks a question; the dispatcher's attention reply is a no-op for the channel-less front ticket.
     await h.runTool(`worker-${ticketId}`, 'orchestrator_report', { state: 'progress', summary: '需要确认', human_action: '要现在发布吗？' })
     await h.runtime.effects.idle()
-    const reply = await h.runTool(h.runtime.masterId, 'orchestrator_reply', { ticket_id: ticketId, purpose: 'attention', human_action: '要现在发布吗？', text: '要现在发布吗？' })
+    const reply = await h.runTool(h.runtime.orchestratorSessionId, 'orchestrator_reply', { ticket_id: ticketId, purpose: 'attention', human_action: '要现在发布吗？', text: '要现在发布吗？' })
     expect(reply).toMatchObject({ frontNoReply: true })
     // Nothing was queued in the outbox for this ticket.
     expect(h.runtime.store.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()!.n).toBe(0)
@@ -343,11 +344,25 @@ describe('TaskService answer, retry, pause and note', () => {
     const replay = await h.runtime.taskService.note({ ticket_id: accepted.ticket.id, text: '另一张工单发现配置键在 settings.ts', command_id: 'note-1', actor: 'orchestrator' })
     expect(replay).toEqual(noted)
     expect(h.runtime.store.tickets.get(accepted.ticket.id)!.inputs.filter(item => item.kind === 'note')).toHaveLength(1)
+    // The same command id with different text is an idempotency conflict, not a second note.
+    expect(await h.runtime.taskService.note({ ticket_id: accepted.ticket.id, text: '不同内容', command_id: 'note-1', actor: 'orchestrator' }))
+      .toMatchObject({ ok: false, code: 'command_conflict' })
+    expect(h.runtime.store.tickets.get(accepted.ticket.id)!.inputs.filter(item => item.kind === 'note')).toHaveLength(1)
+    expect(h.runtime.taskService.command('note-1')).toMatchObject({ tool: 'note', actor: 'orchestrator', decision: 'approved', status: 'succeeded' })
     expect(await h.runtime.taskService.note({ ticket_id: accepted.ticket.id, text: '   ', command_id: 'note-empty', actor: 'orchestrator' }))
       .toMatchObject({ ok: false, code: 'invalid_arguments' })
+    expect(await h.runtime.taskService.note({ ticket_id: accepted.ticket.id, text: 'x'.repeat(NOTE_MAX_CHARS + 1), command_id: 'note-long', actor: 'orchestrator' }))
+      .toMatchObject({ ok: false, code: 'invalid_arguments' })
+    expect(h.runtime.taskService.command('note-long')).toBeUndefined()
+    // An unknown ticket is refused and audited as a failed panel command.
+    expect(await h.runtime.taskService.note({ ticket_id: 'missing-ticket', text: '给不存在的工单', command_id: 'note-unknown', actor: 'panel' }))
+      .toMatchObject({ ok: false, code: 'unknown_ticket' })
+    expect(h.runtime.taskService.command('note-unknown')).toMatchObject({ tool: 'note', actor: 'panel', decision: 'approved', status: 'failed' })
     await h.runtime.taskService.stop({ ticket_id: accepted.ticket.id, command_id: 'stop-note', actor: 'panel' })
     expect(await h.runtime.taskService.note({ ticket_id: accepted.ticket.id, text: '晚了', command_id: 'note-2', actor: 'orchestrator' }))
       .toMatchObject({ ok: false, code: 'not_open' })
+    expect(h.runtime.taskService.command('note-2')).toMatchObject({ tool: 'note', status: 'stale', decision: 'stale' })
+    expect(h.runtime.store.tickets.get(accepted.ticket.id)!.inputs.filter(item => item.kind === 'note')).toHaveLength(1)
   })
 })
 
@@ -481,7 +496,18 @@ describe('panel HTTP routes and retired mailbox path', () => {
     expect(noted.body).toMatchObject({ ok: true, noted: true, ticket_id: accepted.ticket.id })
     await h.runtime.effects.idle()
     expect(h.deliveries.mock.calls.some(([call]) => call.sessionId === accepted.sessionId && call.text.includes('面板注记'))).toBe(true)
-
+    // Panel notes with a command id are idempotent; reused ids with different text conflict; empty text is refused client-side.
+    const repeated = await h.api('POST', `tickets/${accepted.ticket.id}/note`, { text: '面板重复注记', command_id: 'panel-note-1' })
+    expect(repeated.status).toBe(200)
+    expect(repeated.body).toMatchObject({ ok: true, command_id: 'panel-note-1', noted: true })
+    const repeatedAgain = await h.api('POST', `tickets/${accepted.ticket.id}/note`, { text: '面板重复注记', command_id: 'panel-note-1' })
+    expect(repeatedAgain.body).toEqual(repeated.body)
+    const conflict = await h.api('POST', `tickets/${accepted.ticket.id}/note`, { text: '面板另一条', command_id: 'panel-note-1' })
+    expect(conflict.status).toBe(409)
+    expect(conflict.body).toMatchObject({ code: 'command_conflict' })
+    expect(h.runtime.store.tickets.get(accepted.ticket.id)!.inputs.filter(item => item.kind === 'note' && item.text === '面板重复注记')).toHaveLength(1)
+    expect(h.runtime.taskService.command('panel-note-1')).toMatchObject({ tool: 'note', actor: 'panel', decision: 'approved', status: 'succeeded' })
+    expect((await h.api('POST', `tickets/${accepted.ticket.id}/note`, { text: '   ' })).status).toBe(400)
     await h.runTool(accepted.sessionId, 'orchestrator_report', { state: 'progress', summary: '新问题', human_action: '面板能回答吗？' })
     await h.runtime.effects.idle()
     const question = h.runtime.store.questions.openByTicket(accepted.ticket.id)!
@@ -505,6 +531,11 @@ describe('panel HTTP routes and retired mailbox path', () => {
     expect(status.status).toBe(200)
     expect(status.body).toMatchObject({ ok: true, command_id: commandId, status: expect.stringMatching(/quiescent|pending/) })
     expect(second.ticket.ended).toBeUndefined()
+    // After the ticket ended, the HTTP route refuses the note with 409 not_open and no Input is added.
+    const closed = await h.api('POST', `tickets/${accepted.ticket.id}/note`, { text: '结束后不能再注' })
+    expect(closed.status).toBe(409)
+    expect(closed.body).toMatchObject({ code: 'not_open' })
+    expect(h.runtime.store.tickets.get(accepted.ticket.id)!.inputs.some(item => item.kind === 'note' && item.text === '结束后不能再注')).toBe(false)
   })
 
   it('answering a local-source ticket through TaskService writes an answer Input only and never touches the local mailbox file', async () => {

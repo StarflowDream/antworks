@@ -1,7 +1,7 @@
 /**
  * 选择 superagent 的调度窗口（后台 orchestrator / dispatcher，旧称 main Session）id。
  * 2026-12-15 加：允许指定一个已有窗口（session id）当调度窗口；不指定时沿用旧行为（自动生成 orchestrator-<hash> 或持久化的 masterId）。
- * 优先级：显式配置 orchestratorSessionId（兼容旧别名 masterSessionId）> 环境变量 DSH_SUPERAGENT_MASTER_SESSION_ID > 持久化的 masterId > 自动生成。
+ * 优先级：显式配置 orchestratorSessionId > 持久化的 master-id（KV 键保留旧名）> 自动生成。不再读环境变量或旧配置别名。
  * frontSessionId 是唯一面向主人的对话窗口：它绝不能被选为调度窗口，也绝不能被 adopt 成 ROUTER_PRESET。
  */
 export interface MasterChoice {
@@ -15,12 +15,11 @@ export interface MasterChoice {
 export function pickMasterSessionId(input: {
   fallback: string
   configured?: string
-  env?: string
   stored?: string
   frontSessionId?: string
 }): MasterChoice {
   const clean = (value: string | undefined): string => (value ?? '').trim()
-  const explicit = clean(input.configured) || clean(input.env)
+  const explicit = clean(input.configured)
   const stored = clean(input.stored)
   const front = clean(input.frontSessionId)
   const id = explicit || stored || input.fallback
