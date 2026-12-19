@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
+import { FRONT_ALLOWED_TOOLS, FRONT_CUA_DENIED } from '../src/app/front-policy.ts'
+import { CUA_DENIED, RESEARCHER_PRESET, ROUTER_TOOLS, WORKER_PRESET, WORK_TOOLS } from '../src/app/sessions.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
@@ -171,23 +173,58 @@ beforeEach(async () => {
       if (agents.has(sessionId)) return
       const agentCtx = new Context()
       const preset = {}
-      // 2026-12-15：本地 Windows 适配里主 Session 的 restrict 用的是 'pwsh'（sessions.ts 的 shellTool 分支），fake host 的继承表也要有它。
+      // Fake inherited tools: the router's preset now offers only read/read_image from tool-fs; its allow list names those two.
       const inherited = ['bash', 'pwsh', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit']
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
+      const guardChecks: Guard[] = []
+      const guardReason: Guard = execution => {
+        for (const check of guardChecks) {
+          const reason = check(execution)
+          if (reason !== undefined) return reason
+        }
+        return undefined
+      }
+      // DSH's mask: `allow` names must be inherited; `deny` accepts any name; both mask only inherited tools — the
+      // Agent's own registrations and same-key inclusions (here `subagent`) stay visible. Restrictions intersect.
+      const admits = (name: string): boolean => ((restricts.get(sessionId) as { allow?: string[]; deny?: string[] }[] | undefined) ?? [])
+        .every(rule => (rule.allow === undefined || rule.allow.includes(name)) && !(rule.deny?.includes(name) ?? false))
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
         tool); return () => sessionTools.delete(tool.name) },
         // Preset tools are inherited; subagent is registered on the agent itself and cannot be named by restrict.
         get: (name: string, scope?: object) => {
           const own = scope === agents.get(sessionId)
-          return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
+          const inheritedVisible = (scope === preset || own) && inherited.includes(name) && admits(name)
+          const ownVisible = own && (sessionTools.has(name) || name === 'subagent')
+          return inheritedVisible || ownVisible ? { name } : undefined
         },
-        restrict: vi.fn((rule: { allow: string[] }) => {
-          if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
-          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
+        getAll: (scope?: object) => {
+          const own = scope === agents.get(sessionId)
+          const names = new Set<string>()
+          if (scope === preset || own) for (const name of inherited) if (admits(name)) names.add(name)
+          if (own) { for (const name of sessionTools.keys()) names.add(name); names.add('subagent') }
+          return [...names].map(name => ({ name }))
+        },
+        restrict: vi.fn((rule: { allow?: string[]; deny?: string[] }) => {
+          if (rule.allow?.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
+          const added = { ...rule }
+          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], added])
+          // Restrictions intersect and lift exactly by disposing their own rule (the front policy replaces its deny mask).
+          return () => {
+            const rules = restricts.get(sessionId) as { allow?: string[]; deny?: string[] }[] | undefined
+            const at = rules?.indexOf(added) ?? -1
+            if (rules && at >= 0) rules.splice(at, 1)
+          }
         }),
-        guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => {} }) })
+        guard: vi.fn((check: Guard) => {
+          guardChecks.push(check); guards.set(sessionId, guardReason)
+          return () => {
+            const at = guardChecks.indexOf(check)
+            if (at >= 0) guardChecks.splice(at, 1)
+            if (guardChecks.length === 0) guards.delete(sessionId)
+          }
+        }) })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
       agentCtx.reflect.provide('systemPrompt', { section: (spec: Section) => { sections.set(sessionId, spec); return () => {} } })
       const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
@@ -1601,8 +1638,8 @@ it('refuses the main Session a bash command that runs sleep and a long job wait,
   expect(main(timed('gh api repos/acme/widgets/pulls', { timeoutMs: 120_000 }))).toMatch(/^Reports/)
   expect(main(timed("python3 -c 'import time;time.sleep(240)'", { timeoutMs: 600_000 }))).toMatch(/^Reports/)
   expect(main(timed('gh api repos/acme/widgets/pulls', { timeoutMs: 20_000 }))).toBeUndefined()
-  // Under the router preset, the shell moves a command without a timeout to a background job after 5 seconds, and a job
-  // wait without one ends after 5 seconds too; a longer job wait waits for nothing that arrives that way.
+  // The guard keeps the router's 5-second caps for any bash or job call that reaches it (the trimmed router preset no longer
+  // mounts those tools; adopted windows and a host that still offers them are covered): a longer wait is refused.
   expect(main(timed('gh pr checks 7 --watch'))).toBeUndefined()
   expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true } })).toBeUndefined()
   expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 30_000 } })).toMatch(/^Reports/)
@@ -1654,16 +1691,55 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   expect(guards.get(sessionId)!()).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
   expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
-  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', process.platform === 'win32' ? 'pwsh' : 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }])
+  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ROUTER_TOOLS }])
   // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
-  // the worker slots, reach other Sessions or edit documents, whenever they were registered.
-  expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', ...(process.platform === 'win32' ? ['pwsh'] : []), 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
+  // the worker slots, reach other Sessions or edit documents, whenever they were registered. The worker's mask denies
+  // every non-work tool it can see instead of listing allowed work tools, so tools it cannot see yet (or that appear
+  // later in its preset) are never mistaken for forbidden ones; no work tool may be denied. Own tools listed in the deny
+  // set are a no-op: restrictions only mask inherited tools.
+  const workerRules = restricts.get(sessionId) as { allow?: string[]; deny?: string[] }[]
+  expect(workerRules).toHaveLength(1)
+  expect(workerRules[0]!.allow).toBeUndefined()
+  expect(workerRules[0]!.deny).toEqual(expect.arrayContaining(['ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal',
+    'session_create', 'session_send_message', 'feishu_doc_edit']))
+  expect(workerRules[0]!.deny!.filter(name => WORK_TOOLS.includes(name))).toEqual([])
 })
 
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {
   const { sessionId } = await acceptedTicket()
   await runtime.idle()
   expect(sections.get(sessionId)!.text({})).not.toContain(mandateInstructions({ strength: 'inferred' }))
+})
+
+it('denies host CUA calls to the main Session, workers and worker subagents, leaves other tools alone, and lifts the guard on stop', async () => {
+  const { sessionId } = await acceptedTicket()
+  const cua = { name: 'cua_run_code', arguments: { code: 'console.log(1)' } }
+  const read = { name: 'read', arguments: { file_path: 'README.md' } }
+  const route = { name: 'orchestrator_route', arguments: { decisions: [] } }
+  const report = { name: 'orchestrator_report', arguments: { state: 'progress', summary: 'x', human_action: null } }
+  // The router, a worker and its subagents can no longer call the host's own CUA tool; their own tools and read still pass.
+  expect(guards.get(runtime.masterId)!(cua)).toBe(CUA_DENIED)
+  expect(guards.get(runtime.masterId)!(read)).toBeUndefined()
+  expect(guards.get(runtime.masterId)!(route)).toBeUndefined()
+  expect(guards.get(sessionId)!(cua)).toBe(CUA_DENIED)
+  expect(guards.get(sessionId)!(read)).toBeUndefined()
+  expect(guards.get(sessionId)!(report)).toBeUndefined()
+  const create = controller.create as (options: { sessionId: string }) => Promise<void>
+  await create({ sessionId: 'child-cua' })
+  const child = agents.get('child-cua')! as unknown as { session: { header: { parentSession?: string } } }
+  child.session.header = { parentSession: sessionId }
+  await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
+  expect(guards.get('child-cua')!(cua)).toBe(CUA_DENIED)
+  expect(guards.get('child-cua')!(read)).toBeUndefined()
+  expect(guards.get('child-cua')!(report)).toBeUndefined()
+  // A Session that is not one of the superagent's roles keeps its CUA tool: the guard is scoped, not global.
+  await create({ sessionId: 'unrelated' })
+  expect(guards.has('unrelated')).toBe(false)
+  // Releasing the Sessions (Runtime.stop) disposes the guard: the call is no longer denied.
+  await runtime.stop()
+  expect(guards.get(runtime.masterId)).toBeUndefined()
+  expect(guards.get(sessionId)).toBeUndefined()
+  expect(guards.get('child-cua')).toBeUndefined()
 })
 
 it('runs a launch that fails for a passing reason again on the launch backoff three times, then fails its ticket; a failed prepare fails at once', async () => {
@@ -1773,6 +1849,65 @@ it('creates an Executor Session under the bundle\'s worker preset, and the main 
   expect(created.find(options => options.sessionId === runtime.masterId)).toMatchObject({ agentPreset: 'dsh-superagent-router' })
 })
 
+it('uses the researcher preset for worker_kind=research, keeps it across retry recreation, and defaults to the worker preset', async () => {
+  const trigger = feishu('70', '@bot 调研并整理成文档')
+  await receive(trigger)
+  const accepted = await route({ kind: 'accept', trigger_id: trigger.id, title: '资料整理', worktree_name: 'research-notes',
+    acknowledgement: '收到，我来整理资料。', worker_kind: 'research' })
+  const ticketId = (accepted.ticket as { ticket_id: string }).ticket_id
+  expect(accepted.ticket).toMatchObject({ ticket_id: ticketId, worker_kind: 'research' })
+  expect(runtime.store.tickets.get(ticketId)).toMatchObject({ workerKind: 'research' })
+  await runtime.idle()
+  const sessionId = `worker-${ticketId}`
+  const created = () => controller.create.mock.calls.map(([options]) => options as { sessionId: string; agentPreset: string })
+  expect(created().filter(options => options.sessionId === sessionId).map(options => options.agentPreset)).toEqual([RESEARCHER_PRESET])
+  // Remove the Session after a failed assignment and retry: recreating it keeps the ticket's worker kind.
+  await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'Sources unavailable.' })
+  agents.delete(sessionId)
+  await runTool(runtime.masterId, 'orchestrator_ticket_retry', { ticket_id: ticketId })
+  await runtime.idle()
+  expect(created().filter(options => options.sessionId === sessionId).map(options => options.agentPreset)).toEqual([RESEARCHER_PRESET, RESEARCHER_PRESET])
+  expect((agents.get(sessionId) as unknown as { session: { header: { agentPreset: string } } }).session.header.agentPreset).toBe(RESEARCHER_PRESET)
+  // An accept without worker_kind selects the default engineering worker preset.
+  const { ticket: engineer, sessionId: engineerSession } = await acceptedTicket(feishu('71', '@bot 修一下回归'))
+  await runtime.idle()
+  expect(engineer.workerKind).toBe('engineer')
+  expect(created().filter(options => options.sessionId === engineerSession).map(options => options.agentPreset)).toEqual([WORKER_PRESET])
+})
+
+it('falls back to the worker preset for a persisted ticket with an unknown workerKind', async () => {
+  const { ticket, sessionId } = await acceptedTicket(feishu('72', '@bot 修一下回归'))
+  await runtime.idle()
+  await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'Interrupted.' })
+  agents.delete(sessionId)
+  runtime.store.tickets.save({ ...runtime.store.tickets.get(ticket.id)!, workerKind: 'mystery' as never })
+  await runTool(runtime.masterId, 'orchestrator_ticket_retry', { ticket_id: ticket.id })
+  await runtime.idle()
+  const presets = controller.create.mock.calls.map(([options]) => options as { sessionId: string; agentPreset: string })
+    .filter(options => options.sessionId === sessionId).map(options => options.agentPreset)
+  expect(presets).toEqual([WORKER_PRESET, WORKER_PRESET])
+  const card = await runTool(runtime.masterId, 'orchestrator_read', { resource: `ticket/${ticket.id}` })
+  expect(card).not.toHaveProperty('worker_kind')
+})
+
+it('selects the researcher preset again for a research ticket\'s worker switched before its first turn', async () => {
+  const trigger = feishu('80', '@bot 调研并整理')
+  await receive(trigger)
+  const accepted = await route({ kind: 'accept', trigger_id: trigger.id, title: 'Research', worktree_name: 'research-again',
+    acknowledgement: '收到。', worker_kind: 'research' })
+  const ticketId = (accepted.ticket as { ticket_id: string }).ticket_id
+  const sessionId = `worker-${ticketId}`
+  await runtime.idle()
+  const presets = { select: vi.fn(async (_agent: { id: string }, preset: string) => preset), serviceFor: vi.fn(() => undefined) }
+  services.agentPresets = presets
+  await (await restart()).ready
+  await runtime.idle()
+  const emit = (id: string, preset: string) => (runtime as unknown as { ctx: Context }).ctx.emit('agent-preset/selected', id, preset)
+  expect(agents.has(sessionId)).toBe(true)
+  emit(sessionId, 'standard')
+  await vi.waitFor(() => expect(presets.select).toHaveBeenCalledWith(agents.get(sessionId), RESEARCHER_PRESET))
+})
+
 it('selects its own preset again for a main Session or worker a person switched before its first turn, and not after it', async () => {
   const { sessionId } = await acceptedTicket()
   // DSH's preset registry, which takes a selection only before a Session's first turn.
@@ -1811,7 +1946,12 @@ it('gives a subagent of a worker only the worker\'s work tools, and none once th
   const child = agents.get('child-1')! as unknown as { session: { header: { parentSession?: string } } }
   child.session.header = { parentSession: sessionId }
   await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
-  expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', ...(process.platform === 'win32' ? ['pwsh'] : []), 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
+  const childRules = restricts.get('child-1') as { allow?: string[]; deny?: string[] }[] | undefined
+  expect(childRules).toHaveLength(1)
+  expect(childRules![0]!.allow).toBeUndefined()
+  expect(childRules![0]!.deny).toEqual(expect.arrayContaining(['ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal',
+    'session_create', 'session_send_message', 'feishu_doc_edit']))
+  expect(childRules![0]!.deny!.filter(name => WORK_TOOLS.includes(name))).toEqual([])
   expect(guards.get('child-1')!()).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
   expect(guards.get('child-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
@@ -1833,7 +1973,12 @@ it('gives a subagent of a worker\'s subagent the same work tools and guard', asy
     agent.session.header = { parentSession: parent }
     await created.parallel('agent/created', { agent } as never)
   }
-  expect(restricts.get('grandchild-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', ...(process.platform === 'win32' ? ['pwsh'] : []), 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
+  const grandchildRules = restricts.get('grandchild-1') as { allow?: string[]; deny?: string[] }[] | undefined
+  expect(grandchildRules).toHaveLength(1)
+  expect(grandchildRules![0]!.allow).toBeUndefined()
+  expect(grandchildRules![0]!.deny).toEqual(expect.arrayContaining(['ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal',
+    'session_create', 'session_send_message', 'feishu_doc_edit']))
+  expect(grandchildRules![0]!.deny!.filter(name => WORK_TOOLS.includes(name))).toEqual([])
   runtime.engine.stopTicket(ticket.id)
   expect(guards.get('grandchild-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
 })
@@ -1904,7 +2049,7 @@ it('adopts a designated existing window as dispatcher via orchestratorSessionId 
   expect(adoptedAgent?.session.header.agentPreset).toBe('standard')
   const rules = restricts.get(existing) as { allow: string[] }[] | undefined
   expect(rules).toHaveLength(1)
-  expect(rules![0]!.allow).toContain(process.platform === 'win32' ? 'pwsh' : 'bash')
+  expect(rules![0]!.allow).toEqual(ROUTER_TOOLS)
   // Adoption must not rename the user's window into the orchestrator title.
   expect(controller.rename).not.toHaveBeenCalledWith({ sessionId: existing, title: 'dsh-superagent orchestrator' })
   expect(runtime.adoptMaster).toBe(true)
@@ -1940,10 +2085,18 @@ it('keeps the front conversation window separate: it is persisted, exposed, neve
   expect(runtime.orchestratorSessionId).not.toBe(front)
   expect(runtime.frontSessionId).toBe(front)
   expect(runtime.adoptMaster).toBe(false)
-  // The front window is not decorated as orchestrator or worker: no router tools, prompt section, or rename.
-  expect(restricts.has(front)).toBe(false)
+  // The front window is not decorated as orchestrator or worker: no router prompt section or rename. Its runtime tool
+  // policy keeps only the conversation-window whitelist: one deny mask over inherited tools, and the CUA guard.
+  const frontRules = restricts.get(front) as { allow?: string[]; deny?: string[] }[]
+  expect(frontRules).toHaveLength(1)
+  expect(frontRules[0]!.allow).toBeUndefined()
+  expect(frontRules[0]!.deny).toEqual(expect.arrayContaining(['bash', 'schedule_create', 'session_create', 'session_send_message', 'feishu_doc_edit']))
+  expect(frontRules[0]!.deny!.filter(name => FRONT_ALLOWED_TOOLS.includes(name))).toEqual([])
+  expect(guards.get(front)!({ name: 'cua_run_code', arguments: {} })).toBe(FRONT_CUA_DENIED)
+  expect(guards.get(front)!({ name: 'read', arguments: {} })).toBeUndefined()
   expect(sections.has(front)).toBe(false)
-  expect(guards.has(front)).toBe(false)
+  // The dispatcher's own router mask is independent of the front window's mask.
+  expect(restricts.get(runtime.orchestratorSessionId)).toEqual([{ allow: ROUTER_TOOLS }])
   expect(controller.rename).not.toHaveBeenCalledWith({ sessionId: front, title: 'dsh-superagent orchestrator' })
   // DSH's preset selection for the front window is never redirected to the router preset.
   ;(runtime as unknown as { ctx: Context }).ctx.emit('agent-preset/selected', front, 'standard')
@@ -1957,6 +2110,9 @@ it('keeps the front conversation window separate: it is persisted, exposed, neve
   expect(runtime.frontSessionId).toBe(front)
   expect(runtime.orchestratorSessionId).not.toBe(front)
   expect(runtime.orchestratorSessionId).toMatch(/^orchestrator-/)
+  // A reload re-installs the policy over the persisted front window: still one deny mask and one CUA guard.
+  expect(restricts.get(front)).toHaveLength(1)
+  expect(guards.get(front)!({ name: 'cua_run_code', arguments: {} })).toBe(FRONT_CUA_DENIED)
 })
 
 it('refuses to adopt the front window as dispatcher when the environment or stored state names it, falling back with a visible warning', async () => {
@@ -1974,7 +2130,11 @@ it('refuses to adopt the front window as dispatcher when the environment or stor
   expect(runtime.orchestratorSessionId).not.toBe(front)
   expect(runtime.adoptMaster).toBe(false)
   expect(runtime.frontBackWarning).toContain(front)
-  expect(restricts.has(front)).toBe(false)
+  const frontOnly = restricts.get(front) as { allow?: string[]; deny?: string[] }[] | undefined
+  expect(frontOnly).toHaveLength(1)
+  expect(frontOnly![0]!.allow).toBeUndefined()
+  expect(frontOnly![0]!.deny!.filter(name => FRONT_ALLOWED_TOOLS.includes(name))).toEqual([])
+  expect(restricts.get(runtime.orchestratorSessionId)).toEqual([{ allow: ROUTER_TOOLS }])
   expect(await api('GET', 'state')).toMatchObject({ body: { orchestratorSessionId: runtime.orchestratorSessionId,
     frontSessionId: front, frontBackWarning: expect.stringContaining(front) } })
   // A stored dispatcher id equal to the front window is refused the same way.
@@ -1984,7 +2144,11 @@ it('refuses to adopt the front window as dispatcher when the environment or stor
   expect(runtime.orchestratorSessionId).not.toBe(front)
   expect(runtime.adoptMaster).toBe(false)
   expect(runtime.frontBackWarning).toContain(front)
-  expect(restricts.has(front)).toBe(false)
+  const frontAgain = restricts.get(front) as { allow?: string[]; deny?: string[] }[] | undefined
+  expect(frontAgain).toHaveLength(1)
+  expect(frontAgain![0]!.allow).toBeUndefined()
+  expect(frontAgain![0]!.deny!.filter(name => FRONT_ALLOWED_TOOLS.includes(name))).toEqual([])
+  expect(restricts.get(runtime.orchestratorSessionId)).toEqual([{ allow: ROUTER_TOOLS }])
 })
 
 it('leaves a ticket waiting on its prerequisites pending across an executor resume, then starts it once they complete', async () => {

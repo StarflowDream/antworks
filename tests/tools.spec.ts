@@ -163,6 +163,26 @@ it('routes several triggers in one call, in order, and answers a refused or fail
   expect(h.runtime.store.tickets.list()).toHaveLength(2)
 })
 
+it('accepts worker_kind=research on a routed ticket, defaults to engineer, and refuses an unknown kind alone', async () => {
+  const [research, normal, invalid] = ['41', '42', '43'].map(id => feishu(id, `@bot 请求 ${id}`)) as [ReturnType<typeof feishu>, ReturnType<typeof feishu>, ReturnType<typeof feishu>]
+  for (const trigger of [research, normal, invalid]) h.runtime.receive(trigger)
+  await h.runtime.idle()
+  const accept = { kind: 'accept', acknowledgement: '收到。' }
+  const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+    { ...accept, trigger_id: research.id, title: 'Research', worktree_name: 'research-notes', worker_kind: 'research' },
+    { ...accept, trigger_id: normal.id, title: 'Fix', worktree_name: 'fix-other' },
+    { ...accept, trigger_id: invalid.id, title: 'Bad', worktree_name: 'bad-kind', worker_kind: 'designer' },
+  ] }) as { results: Record<string, unknown>[] }
+  expect(results[0]).toMatchObject({ decision: 'accept', ticket: { title: 'Research', worker_kind: 'research' } })
+  expect(results[1]).toMatchObject({ decision: 'accept', ticket: { title: 'Fix' } })
+  expect(results[1]!.ticket).not.toHaveProperty('worker_kind')
+  expect(results[2]).toMatchObject({ kind: 'accept', refused: expect.stringMatching(/^worker_kind: /) })
+  const tickets = h.runtime.store.tickets.list()
+  expect(tickets).toHaveLength(2)
+  expect(tickets.find(ticket => ticket.title === 'Research')).toMatchObject({ workerKind: 'research' })
+  expect(tickets.find(ticket => ticket.title === 'Fix')).toMatchObject({ workerKind: 'engineer' })
+})
+
 it('refuses alone an item that lacks a field its kind needs or breaks a field\'s limit, naming the field, and ignores unused fields', async () => {
   const triggers = ['2', '3', '4', '5', '6'].map(id => feishu(id, `@bot 请求 ${id}`))
   for (const trigger of triggers) h.runtime.receive(trigger)

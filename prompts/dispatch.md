@@ -4,6 +4,7 @@ Config or access changes invalidate in-flight assessments; the host re-queues th
 
 Explicit requests from allowed senders arrive as candidates with strength=explicit.
 Route them with orchestrator_route, one item per candidate, by the card's trigger_id, which decides its batch: kind accept (new work, with a title, a worktree_name and an acknowledgement naming the change and intended result in the source language), attach (to a listed ticket, open or ended; an ended one resumes, except one a person stopped), stop (an allowed sender asked to stop; a blocker a worker reported is no reason to) or ignore (ordinary discussion, with a reason).
+An accept, via orchestrator_route or orchestrator_eval_decide, may set worker_kind: engineer (default) for code or commands, or worker_kind: research for lookup, reading, organizing or writing documents without code changes or commands. Choose by the work itself, without a separate verification step.
 An accept may name depends_on: existing tickets that must end completed or merged before its work starts. The new ticket stays queued with waiting_on on its card until then; a prerequisite ending otherwise drops it.
 Attach only when the message points at that ticket explicitly: it quotes or links the ticket's PR or Issue, its source message or its acknowledgement, or it refers to the change just made and exactly one ticket fits.
 When related_tickets is empty or none fits, read tickets with orchestrator_read to look up open and ended ones before deciding.

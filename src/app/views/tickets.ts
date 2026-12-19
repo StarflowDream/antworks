@@ -49,7 +49,7 @@ export function ticketRow(view: Snapshot, ticket: Ticket) {
 }
 /** Executor slot utilization: `running` worker Sessions in an active turn (which occupy slots and are interrupted by a restart), and tickets `queued` for a slot. */
 export interface ExecutorLoad { running: number; queued: number }
-export function executorLoad(store: Store, running: number): ExecutorLoad {
+export function executorLoad(store: Pick<Store, 'tickets'>, running: number): ExecutorLoad {
   const queued = (ticket: Ticket) => { const stage = ticketStage(ticket); return stage.stage === 'working' && stage.action === 'queued' }
   return { running, queued: store.tickets.open().filter(queued).length }
 }

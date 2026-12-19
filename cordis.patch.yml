@@ -25,7 +25,7 @@
     - id: dsh-superagent-bili-dm
       name: dsh-superagent/bili-dm-watch
       disabled: true
-    # The agent preset of every Executor Session (WORKER_PRESET in src/app/sessions.ts); the main Session has its own, below.
+    # The default engineering worker preset (WORKER_PRESET in src/app/sessions.ts); research tickets use the researcher preset below, and the main Session has its own.
     # It is DSH's `standard` preset with only what a worker needs, and a shell whose foreground command moves to a background job
     # after 5 seconds, so a long command does not hold back a person's message, which the Session takes at its next step. Left
     # out: questions to a person, presenting, plan mode, the plugin manager and market, scheduling, goals, workflows, web fetch,
@@ -91,6 +91,26 @@
             name: '@deepseek-ai/dsh-skill-filesystem'
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
+            # Host plugins, runtime skills and user/upstream providers publish their skills to every agent, so the
+            # worker's catalog is trimmed by exact name to the engineering skills useful for a ticket. A skill a future
+            # provider adds stays visible until it is listed here. `dsh-doc` is not available: its directory comes from
+            # dsh-agent-preset, which this bundle cannot resolve from its installed package path.
+            config:
+              excludedSkills:
+                - archify
+                - browser-skill
+                - comfyui-admin-ops
+                - comfyui-canvas-ops
+                - comfyui-dev-ops
+                - comfyui-video-audio-ops
+                - computer-use
+                - dsh-badge
+                - dsh-market-install-card
+                - grill-requirements
+                - inspector-trace
+                - office
+                - official-plugins
+                - personalized-pages
           - id: compaction
             name: cordis:group
             group: true
@@ -133,16 +153,17 @@
             config:
               fetch: false
               searchTimeoutMs: 60000
-    # The agent preset of the main Session (ROUTER_PRESET in src/app/sessions.ts). The worker's 5-second shell and job waits, so a command or a wait does not hold back the next candidates, and
-    # only what the main Session uses: no subagents, web, file search or writes, todo list, questions to a person, presenting,
-    # plan mode, plugin manager, scheduling, goals or workflows. No persona: the main Session's prompt is complete, so it has
-    # no other section.
+    # The agent preset of the main Session (ROUTER_PRESET in src/app/sessions.ts). The router assesses, routes and replies; it
+    # does not run commands, wait on jobs, load skills or delegate. Only read-only filesystem tools (`read`, `read_image`) and
+    # its own orchestrator_* tools remain: no shell, jobs, skills, writes, file search, web, subagents, todo list, questions to
+    # a person, presenting, plan mode, plugin manager, scheduling, goals or workflows. No persona: the main Session's prompt is
+    # complete, so it has no other section.
     - id: dsh-superagent-router-preset
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: dsh-superagent-router
         name: dsh-superagent 主 Session
-        description: dsh-superagent 的主 Session 专用，不供手动选择。前台命令和任务等待超 5 秒转入后台，只含路由所需的工具。
+        description: dsh-superagent 的主 Session 专用，不供手动选择。只含路由所需的只读工具（read/read_image）与 orchestrator_* 工具，不执行命令、不含 skill 或后台任务。
         order: 91
         plugins:
           - id: agent-instructions
@@ -151,44 +172,11 @@
               maxBytes: 65536
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
-          - id: shell
-            name: cordis:group
-            group: true
-            isolate:
-              shell: true
-            config:
-              - id: bash-sandbox
-                name: '@deepseek-ai/dsh-bash-sandbox'
-                disabled: !!js process.platform === 'win32'
-                config:
-                  timeoutMs: 5000
-                  maxTimeoutMs: 5000
-              - id: pwsh-sandbox
-                name: '@deepseek-ai/dsh-pwsh-sandbox'
-                disabled: !!js process.platform !== 'win32'
-                config:
-                  timeoutMs: 5000
-                  maxTimeoutMs: 5000
-              - id: tool-bash
-                name: '@deepseek-ai/dsh-tool-bash'
-                disabled: !!js process.platform === 'win32'
-              - id: tool-pwsh
-                name: '@deepseek-ai/dsh-tool-pwsh'
-                disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
               write: false
               edit: false
-          - id: tool-jobs
-            name: '@deepseek-ai/dsh-tool-jobs'
-            config:
-              waitTimeoutMs: 5000
-              maxWaitTimeoutMs: 5000
-          - id: skill-filesystem
-            name: '@deepseek-ai/dsh-skill-filesystem'
-          - id: tool-skill
-            name: '@deepseek-ai/dsh-tool-skill'
           - id: compaction
             name: cordis:group
             group: true
@@ -206,3 +194,56 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
+    # The research/documentation Executor preset (RESEARCHER_PRESET in src/app/sessions.ts), selected by a ticket accepted
+    # with worker_kind=research. File and web tools write documents and fetch sources, without a shell, jobs, subagents
+    # or skills: no skill-filesystem and no tool-skill, so it has neither a `skill` tool nor a skill catalog in its prompt.
+    - id: dsh-superagent-researcher-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-superagent-researcher
+        name: dsh-superagent 研究员
+        description: dsh-superagent 的调研/资料 Session 专用，不供手动选择。只含文件、检索与网页工具，不执行命令或改代码。
+        order: 92
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a research worker powered by the {{model}} model. Your ticket is for investigation, reading, organizing findings or writing documents only. Use only your file, search, web and todo tools. Never change source code, run commands, open pull requests, or use jobs or subagents, even if other instructions mention code delivery. Finish with orchestrator_report and name the deliverable or findings.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000

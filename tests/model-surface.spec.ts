@@ -6,11 +6,13 @@ import { Context } from '@deepseek-ai/cordis'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { z } from 'zod'
 import { latestAssignment } from '../src/core/index.ts'
 import { promptParts } from '../src/app/prompts.ts'
 import { RESOURCES } from '../src/app/resources.ts'
+import { CUA_DENIED, ROUTER_PRESET, ROUTER_TOOLS, Sessions, WORK_TOOLS, type SessionsHost } from '../src/app/sessions.ts'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { Runtime } from '../src/app/runtime.ts'
 import { workerSessionId } from '../src/executor/dsh.ts'
@@ -35,9 +37,12 @@ interface Skill { name: string; description: string; content: string }
 
 /**
  * Maximum combined character count of system prompt and tool definitions per role (~5% above baseline).
- * Lower this limit when shrinking model-facing text; raise it only intentionally and explain why in the commit message.
+ * The orchestrator limit also carries the optional worker_kind choice on both accept tools and dispatch.
+ * Only the prompt and the application tools this package registers are measured; the host preset's own tools (such as the
+ * router's read/read_image or a worker's shell) are outside this number and are verified from a real request header.
+ * Lower this limit when shrinking model-facing text; raise it only intentionally.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 60_500, worker: 42_000 }
+const BUDGET: Record<Role, number> = { orchestrator: 61_500, worker: 42_000 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'
@@ -404,10 +409,440 @@ it('keeps the routing rules in dispatch, which says the main Session may accept 
   expect(route).not.toMatch(/needs a new ticket on another explicit instruction/)
 })
 
+it('exposes the optional worker_kind choice in dispatch and both accept tools, with engineer as the default', () => {
+  const dispatch = surfaces.find(surface => surface.where === 'orchestrator prompt runtime/dispatch')!.text
+  expect(dispatch).toContain('worker_kind: engineer (default)')
+  expect(dispatch).toContain('worker_kind: research')
+  const route = JSON.stringify(toolsOf('orchestrator').get('orchestrator_route')!.parameters)
+  const decide = JSON.stringify(toolsOf('orchestrator').get('orchestrator_eval_decide')!.parameters)
+  for (const schema of [route, decide]) {
+    expect(schema).toContain('"worker_kind"')
+    expect(schema).toContain('engineer (default)')
+    expect(schema).toContain('research')
+  }
+  expect(decide).toContain('"enum":["engineer","research"]')
+})
+
 it('lists in the main Session\'s Policy section exactly the enabled rules, as the drive\'s save left them', () => {
   const text = host.sections.get(host.runtime.masterId)!({}), at = text.indexOf('## Policy')
   const listed = text.slice(at, text.indexOf('\n\n', at)).split('\n').filter(line => line.startsWith('- '))
   expect(listed).toEqual(ruleLines())
   // The drive disabled the visual rule and changed the copy rule's instruction.
   expect(listed).toEqual([expect.stringMatching(/^- .* \(copy\): .*Keep the wording short\.$/)])
+})
+
+interface FakeTool { name: string; description?: string; parameters?: unknown; output?: unknown; execute?: unknown }
+type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
+
+/**
+ * Models the parts of DSH's ToolsService the Sessions touch: global tools, the preset's inherited tools, and the
+ * Agent's own tools. `restrict` masks only inherited tools; `allow` names must be inherited, `deny` accepts any name.
+ */
+function scopedTools(ctx: Context, owner: object) {
+  const globalTools = new Map<string, FakeTool>()
+  const presetTools = new Map<string, FakeTool>()
+  const registryTools = new Map<string, FakeTool>()
+  const registryVisible = new Set<string>()
+  const own = new Map<string, FakeTool>()
+  const rules: { allow?: Set<string>; deny?: Set<string> }[] = []
+  const guards: Guard[] = []
+  const knownInherited = () => new Set([...globalTools.keys(), ...presetTools.keys(), ...registryTools.keys()])
+  const admits = (name: string) => rules.every(rule => (rule.allow === undefined || rule.allow.has(name)) && !(rule.deny?.has(name) ?? false))
+  const inheritedVisible = (name: string) =>
+    (globalTools.has(name) || presetTools.has(name) || (registryTools.has(name) && registryVisible.has(name))) && admits(name)
+  const visibleNames = (): string[] => {
+    const names = new Set(own.keys())
+    for (const name of new Set([...globalTools.keys(), ...presetTools.keys()])) if (inheritedVisible(name)) names.add(name)
+    for (const name of registryTools.keys()) if (registryVisible.has(name) && admits(name)) names.add(name)
+    return [...names]
+  }
+  const emit = ctx.emit.bind(ctx) as (name: string, ...args: unknown[]) => void
+  const change = () => { emit('tools/change') }
+  const service = {
+    register: vi.fn((tool: FakeTool) => { own.set(tool.name, tool); change(); return () => { own.delete(tool.name); change() } }),
+    get: vi.fn((name: string, scope?: object) => {
+      // The unscoped view lists global tools and an included registry's entries even before an Agent sees them.
+      if (scope === undefined) return globalTools.has(name) || registryTools.has(name) ? { name } : undefined
+      if (scope !== owner) return globalTools.has(name) || presetTools.has(name) ? { name } : undefined
+      return own.has(name) || inheritedVisible(name) ? { name } : undefined
+    }),
+    getAll: vi.fn((scope?: object) => {
+      if (scope === undefined) return [...new Set([...globalTools.keys(), ...registryTools.keys()])].map(name => ({ name }))
+      if (scope !== owner) return [...new Set([...globalTools.keys(), ...presetTools.keys()])].map(name => ({ name }))
+      return visibleNames().map(name => ({ name }))
+    }),
+    restrict: vi.fn((filter: { allow?: string[]; deny?: string[] }) => {
+      const known = knownInherited()
+      if (filter.allow !== undefined) {
+        const unknown = filter.allow.filter(name => !known.has(name))
+        if (unknown.length > 0) throw new Error(`tools.restrict() names unknown inherited tool${unknown.length > 1 ? 's' : ''} ${unknown.map(name => `"${name}"`).join(', ')}`)
+      }
+      const rule = { ...filter.allow === undefined ? {} : { allow: new Set(filter.allow) }, ...filter.deny === undefined ? {} : { deny: new Set(filter.deny) } }
+      rules.push(rule)
+      change()
+      return () => {
+        const at = rules.indexOf(rule)
+        if (at >= 0) rules.splice(at, 1)
+        change()
+      }
+    }),
+    guard: vi.fn((guard: Guard) => { guards.push(guard); return () => { const at = guards.indexOf(guard); if (at >= 0) guards.splice(at, 1) } }),
+  }
+  return {
+    service, rules, guards, visible: visibleNames,
+    addGlobal: (name: string) => { globalTools.set(name, { name }); change() },
+    addPreset: (name: string) => { presetTools.set(name, { name }); change() },
+    addRegistry: (name: string) => { registryTools.set(name, { name }) },
+    // A per-Agent provider setting availability later does not emit tools/change (DSH's AgentToolRegistry.set()).
+    setRegistry: (names: string[]) => { registryVisible.clear(); for (const name of names) registryVisible.add(name) },
+  }
+}
+
+interface WorkerAgent { id: string; ctx: Context; status: string; session: { id: string; header: Record<string, unknown>; snapshotEvents: () => never[] } }
+
+/** A decorated-worker fixture with ticket `t1`, one own tool, and a real Context for tool/agent events. */
+async function workerHarness(kind: 'engineer' | 'research' = 'engineer') {
+  const ctx = new Context()
+  const ticket: { id: string; ended?: unknown; workerKind?: string } = { id: 't1', workerKind: kind }
+  const agentCtx = new Context()
+  const agent: WorkerAgent = { id: 'worker-t1', ctx: agentCtx, status: 'idle',
+    session: { id: 'worker-t1', header: { agentPreset: kind === 'research' ? 'dsh-superagent-researcher' : 'dsh-superagent-worker' }, snapshotEvents: () => [] } }
+  const agents = new Map<string, WorkerAgent>([['worker-t1', agent]])
+  ctx.reflect.provide('agents' as never, { get: (id: string) => agents.get(id) } as never)
+  const tools = scopedTools(ctx, agent)
+  agentCtx.reflect.provide('tools', tools.service)
+  agentCtx.reflect.provide('skills', { register: () => () => {} })
+  agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+  const store = {
+    tickets: { get: (id: string) => id === ticket.id ? ticket : undefined },
+    settings: () => ({ eval: { model: null }, executor: { model: null } }),
+    get: vi.fn(() => undefined), set: vi.fn(), keys: vi.fn(() => []),
+  }
+  const bindWorkerEnvironment = vi.fn(() => true)
+  const host = {
+    context: ctx, store,
+    prompts: { current: () => ({ revision: 1, config: { skills: {} } }), version: () => ({ revision: 1, config: { skills: {} } }),
+      compose: () => '', skills: () => new Map() },
+    effects: { handle: vi.fn(), enqueue: vi.fn(), idle: vi.fn(), pending: vi.fn() },
+    health: { set: vi.fn() }, orchestratorSessionId: 'orchestrator-test', lifetime: new AbortController().signal,
+    closing: () => false, environment: () => [], workerEnvironment: () => ({}), bindWorkerEnvironment,
+    tools: (_agent: unknown, ticketArg?: unknown) => ticketArg === undefined ? []
+      : [{ name: 'orchestrator_report', description: 'report', schema: z.object({}), execute: async () => ({}) }],
+  } as unknown as SessionsHost
+  const sessions = new Sessions(host)
+  sessions.install()
+  const parallel = ctx.parallel.bind(ctx) as (name: string, ...args: unknown[]) => Promise<unknown>
+  const emit = ctx.emit.bind(ctx) as (name: string, ...args: unknown[]) => void
+  return {
+    ctx, agent, agents, ticket, tools, sessions, bindWorkerEnvironment,
+    created: async (target: WorkerAgent = agent) => { await parallel('agent/created', { agent: target }) },
+    status: (status: string, target: WorkerAgent = agent) => { emit('agent/status', { agent: target, status }) },
+  }
+}
+
+/** A decorated-router fixture: the two read-only preset tools, a global tool, the router's own tools and host CUA. */
+async function routerHarness() {
+  const ctx = new Context()
+  const agentCtx = new Context()
+  const agent: WorkerAgent = { id: 'orchestrator-test', ctx: agentCtx, status: 'idle',
+    session: { id: 'orchestrator-test', header: { agentPreset: ROUTER_PRESET }, snapshotEvents: () => [] } }
+  const agents = new Map<string, WorkerAgent>([[agent.id, agent]])
+  ctx.reflect.provide('agents' as never, { get: (id: string) => agents.get(id) } as never)
+  const tools = scopedTools(ctx, agent)
+  agentCtx.reflect.provide('tools', tools.service)
+  agentCtx.reflect.provide('skills', { register: () => () => {} })
+  agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+  const store = {
+    tickets: { get: () => undefined },
+    settings: () => ({ eval: { model: null }, executor: { model: null } }),
+    get: vi.fn(() => undefined), set: vi.fn(), keys: vi.fn(() => []),
+  }
+  const host = {
+    context: ctx, store,
+    prompts: { current: () => ({ revision: 1, config: { skills: {} } }), version: () => ({ revision: 1, config: { skills: {} } }),
+      compose: () => '', skills: () => new Map() },
+    effects: { handle: vi.fn(), enqueue: vi.fn(), idle: vi.fn(), pending: vi.fn() },
+    health: { set: vi.fn() }, orchestratorSessionId: agent.id, lifetime: new AbortController().signal,
+    closing: () => false, environment: () => [], workerEnvironment: () => ({}), bindWorkerEnvironment: vi.fn(() => true),
+    tools: (_agent: unknown, ticketArg?: unknown) => ticketArg === undefined
+      ? [{ name: 'orchestrator_route', description: 'route', schema: z.object({}), execute: async () => ({}) },
+         { name: 'orchestrator_read', description: 'read', schema: z.object({}), execute: async () => ({}) }]
+      : [],
+  } as unknown as SessionsHost
+  const sessions = new Sessions(host)
+  sessions.install()
+  const parallel = ctx.parallel.bind(ctx) as (name: string, ...args: unknown[]) => Promise<unknown>
+  return { ctx, agent, agents, tools, sessions, created: async () => { await parallel('agent/created', { agent }) } }
+}
+
+describe('worker tool restriction', () => {
+  it('keeps a research worker to the research tools under the same deny mask, without denying a work tool', async () => {
+    const host = await workerHarness('research')
+    const { tools } = host
+    // The researcher preset has no skill-filesystem/tool-skill, so its surface has no skill tool (or skill catalog).
+    const offered = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'todo_write']
+    for (const name of offered) tools.addPreset(name)
+    for (const name of ['ask_user_question', 'plugin_manager', 'schedule_create']) tools.addGlobal(name)
+    await host.created()
+    expect(tools.rules.every(rule => rule.allow === undefined)).toBe(true)
+    expect(tools.visible()).toEqual(expect.arrayContaining([...offered, 'orchestrator_report']))
+    for (const name of ['ask_user_question', 'plugin_manager', 'schedule_create']) expect(tools.visible()).not.toContain(name)
+    const deny = tools.rules.flatMap(rule => [...rule.deny ?? []])
+    expect(deny).toEqual(expect.arrayContaining(['ask_user_question', 'plugin_manager', 'schedule_create']))
+    expect(deny.filter(name => WORK_TOOLS.includes(name))).toEqual([])
+    expect(host.bindWorkerEnvironment).not.toHaveBeenCalled()
+    // The preset offers no shell, job, subagent or skill tool; the deny mask never requires them.
+    for (const name of ['bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'subagent', 'skill']) expect(tools.visible()).not.toContain(name)
+  })
+
+  it('adds only read-only memory and Bilibili lookups to the work tools, keeping mutating tools and CUA out', async () => {
+    // The host plugins register these tools globally (meow-memory / dsh-memory-own and dsh-bili-scroll), and DSH's
+    // ToolsService.view inherits every global tool for the worker preset; only WORK_TOOLS decides which stay unmasked.
+    const readOnly = ['memory_project', 'memory_search', 'memory_read', 'bili_status', 'bili_search', 'bili_comments', 'bili_subtitle',
+      'bili_frames', 'bili_cover', 'bili_whoami']
+    const mutating = ['bili_config', 'bili_reply', 'bili_run', 'bili_setup', 'bili_login_start', 'bili_login_poll', 'memory_remember',
+      'memory_update', 'memory_dream', 'memory_find_similar', 'memory_home', 'ask_user_question', 'present']
+    for (const name of readOnly) expect(WORK_TOOLS, name).toContain(name)
+    for (const name of [...mutating, 'cua_run_code']) expect(WORK_TOOLS, name).not.toContain(name)
+    // Workers see the read-only MCP tools when the profile offers them as globals; write/config tools remain masked.
+    const host = await workerHarness()
+    const { tools } = host
+    for (const name of [...readOnly, ...mutating]) tools.addGlobal(name)
+    tools.service.register({ name: 'cua_run_code' })
+    await host.created()
+    for (const name of readOnly) {
+      expect(tools.visible(), name).toContain(name)
+      expect(tools.guards.every(guard => guard({ name, arguments: {} }) === undefined), name).toBe(true)
+    }
+    for (const name of mutating) expect(tools.visible(), name).not.toContain(name)
+    const deny = tools.rules.flatMap(rule => [...rule.deny ?? []])
+    expect(deny).toEqual(expect.arrayContaining(mutating))
+    expect(deny.filter(name => WORK_TOOLS.includes(name))).toEqual([])
+    // CUA stays visible only on the Agent's own layer (host limitation) and its call is still refused by the monotonic guard.
+    expect(tools.visible()).toContain('cua_run_code')
+    expect(tools.guards.some(guard => guard({ name: 'cua_run_code', arguments: {} }) === CUA_DENIED)).toBe(true)
+  })
+
+  it('keeps the final preset work tools and hides non-work tools when the preset registers them in two late batches', async () => {
+    const host = await workerHarness()
+    const { tools } = host
+    // First batch: only part of the preset's work tools are present when the Agent is decorated. The old parent-scope
+    // lookup saw only global tools (here web_fetch), restricted with allow:['web_fetch'], and masked every later tool.
+    tools.addGlobal('web_fetch')
+    tools.addGlobal('ask_user_question')
+    for (const name of ['read', 'grep', 'bash', 'pwsh', 'plugin_manager']) tools.addPreset(name)
+    await host.created()
+    expect(tools.rules.every(rule => rule.allow === undefined)).toBe(true)
+    expect(tools.visible()).toEqual(expect.arrayContaining(['read', 'grep', 'bash', 'pwsh', 'web_fetch', 'orchestrator_report']))
+    expect(tools.visible()).not.toContain('ask_user_question')
+    expect(tools.visible()).not.toContain('plugin_manager')
+
+    // Second batch arrives later: more preset work tools and a non-work tool. A tools/change refresh masks the new
+    // non-work tool without touching any work tool, so all work tools are visible once offered.
+    const late = ['write', 'edit', 'read_image', 'glob', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill',
+      'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
+    for (const name of late) tools.addPreset(name)
+    tools.addPreset('apply_patch')
+    const expected = WORK_TOOLS.filter(name => ['read', 'grep', 'bash', 'pwsh', 'web_fetch', ...late].includes(name))
+    expect(expected).toEqual(expect.arrayContaining(['read', 'pwsh', 'web_search', 'subagent', 'interrupt_agent', 'web_fetch']))
+    expect(tools.visible()).toEqual(expect.arrayContaining([...expected, 'orchestrator_report']))
+    expect(tools.visible()).not.toContain('apply_patch')
+    expect(tools.visible()).not.toContain('ask_user_question')
+    expect(tools.visible()).not.toContain('plugin_manager')
+    // The deny mask only names non-work tools: it never requires knowing which work tools the preset will offer.
+    const deny = tools.rules.flatMap(rule => [...rule.deny ?? []])
+    expect(deny.filter(name => WORK_TOOLS.includes(name))).toEqual([])
+    expect(deny).toEqual(expect.arrayContaining(['ask_user_question', 'plugin_manager', 'apply_patch']))
+    // A non-work tool registered globally after the first mask is denied on the same tools/change signal.
+    tools.addGlobal('never-maskable')
+    expect(tools.visible()).not.toContain('never-maskable')
+    // Own-layer tools are exempt from restrict masks by DSH design: host CUA registers cua_run_code this way (same
+    // Agent key), so it stays visible in the model surface — a host limitation. A monotonic guard denies its call, while
+    // the worker's own orchestrator_* tools and read stay callable.
+    tools.service.register({ name: 'cua_run_code' })
+    expect(tools.rules.flatMap(rule => [...rule.deny ?? []])).toContain('cua_run_code')
+    expect(tools.visible()).toContain('cua_run_code')
+    expect(tools.guards.some(guard => guard({ name: 'cua_run_code', arguments: {} }) === CUA_DENIED)).toBe(true)
+    for (const name of ['orchestrator_report', 'read']) expect(tools.guards.every(guard => guard({ name, arguments: {} }) === undefined)).toBe(true)
+  })
+
+  it('allows per-Agent registry work tools set later without tools/change and masks non-work ones before a turn', async () => {
+    const host = await workerHarness()
+    const { tools } = host
+    tools.addPreset('read')
+    tools.addGlobal('web_fetch')
+    tools.addRegistry('web_search')
+    tools.addRegistry('plan')
+    // Not visible yet for this Agent: the provider sets availability asynchronously after decoration.
+    await host.created()
+    expect(tools.visible()).not.toContain('web_search')
+    expect(tools.visible()).not.toContain('plan')
+    tools.setRegistry(['web_search', 'plan']) // no tools/change emitted
+    // agent/status running is delivered before the next step captures its tools: the mask refreshes, denying the
+    // newly available non-work tool while the newly available work tool stays allowed without any allow list.
+    host.status('running')
+    expect(tools.visible()).toContain('web_search')
+    expect(tools.visible()).not.toContain('plan')
+    expect(tools.rules.flatMap(rule => [...rule.deny ?? []])).toContain('plan')
+    // The ticket guard still applies independently of the tool mask.
+    expect(tools.guards.every(guard => guard({ name: 'read', arguments: {} }) === undefined)).toBe(true)
+    host.ticket.ended = { outcome: 'completed' }
+    expect(tools.guards.some(guard => guard({ name: 'read', arguments: {} }) === 'Ticket ended; new work needs a new authorized ticket')).toBe(true)
+  })
+
+  it('gives a subagent below a worker the work-tool mask and leaves an unrelated Session alone', async () => {
+    const host = await workerHarness()
+    const { ctx, tools, agents } = host
+    tools.addPreset('read')
+    tools.addGlobal('web_fetch')
+    tools.addPreset('ask_user_question')
+    await host.created()
+    expect(tools.visible()).not.toContain('ask_user_question')
+    const makeAgent = async (id: string, header: Record<string, unknown>) => {
+      const agentCtx = new Context()
+      const agent: WorkerAgent = { id, ctx: agentCtx, status: 'idle', session: { id, header, snapshotEvents: () => [] } }
+      const scoped = scopedTools(ctx, agent)
+      agentCtx.reflect.provide('tools', scoped.service)
+      agentCtx.reflect.provide('skills', { register: () => () => {} })
+      agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+      agents.set(id, agent)
+      scoped.addGlobal('web_fetch')
+      scoped.addPreset('read')
+      scoped.addPreset('ask_user_question')
+      await host.created(agent)
+      return scoped
+    }
+    const child = await makeAgent('child-1', { agentPreset: 'standard', parentSession: 'worker-t1' })
+    expect(child.visible()).toEqual(expect.arrayContaining(['read', 'web_fetch']))
+    expect(child.visible()).not.toContain('ask_user_question')
+    expect(child.rules.flatMap(rule => [...rule.deny ?? []])).toContain('ask_user_question')
+    expect(child.guards.some(guard => guard({ name: 'read', arguments: {} }) === 'Ticket ended; new work needs a new authorized ticket')).toBe(false)
+    // A subagent of an unrelated Session (no worker ancestor) is not restricted or guarded.
+    const other = await makeAgent('child-2', { agentPreset: 'standard', parentSession: 'someone-else' })
+    expect(other.rules).toEqual([])
+    expect(other.guards).toEqual([])
+  })
+
+  it('denies cua_run_code to a worker and its subagent while leaving other tools, and lifts the guard when released', async () => {
+    const host = await workerHarness()
+    const { ctx, tools, agents } = host
+    tools.addPreset('read')
+    tools.service.register({ name: 'cua_run_code' })
+    await host.created()
+    const cua = { name: 'cua_run_code', arguments: {} }
+    expect(tools.visible()).toContain('cua_run_code')
+    expect(tools.guards.some(guard => guard(cua) === CUA_DENIED)).toBe(true)
+    for (const name of ['orchestrator_report', 'read']) expect(tools.guards.every(guard => guard({ name, arguments: {} }) === undefined)).toBe(true)
+    // The subagent below the worker gets the same guard through workOnly; its own tools stay allowed.
+    const agentCtx = new Context()
+    const child: WorkerAgent = { id: 'child-1', ctx: agentCtx, status: 'idle',
+      session: { id: 'child-1', header: { agentPreset: 'standard', parentSession: 'worker-t1' }, snapshotEvents: () => [] } }
+    const scoped = scopedTools(ctx, child)
+    agentCtx.reflect.provide('tools', scoped.service)
+    agentCtx.reflect.provide('skills', { register: () => () => {} })
+    agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+    agents.set('child-1', child)
+    scoped.addPreset('read')
+    scoped.service.register({ name: 'cua_run_code' })
+    await host.created(child)
+    expect(scoped.guards.some(guard => guard(cua) === CUA_DENIED)).toBe(true)
+    for (const name of ['read', 'orchestrator_report']) expect(scoped.guards.every(guard => guard({ name, arguments: {} }) === undefined)).toBe(true)
+    // Releasing the decorated Sessions disposes the guards: the CUA call is no longer denied.
+    host.sessions.dispose()
+    expect(tools.guards.some(guard => guard(cua) === CUA_DENIED)).toBe(false)
+    expect(scoped.guards.some(guard => guard(cua) === CUA_DENIED)).toBe(false)
+  })
+})
+
+describe('router tool surface and CUA guard', () => {
+  it('keeps only read/read_image and its own orchestrator_* tools, denies cua_run_code, and restores the surface on dispose', async () => {
+    const host = await routerHarness()
+    const { tools, sessions } = host
+    tools.addPreset('read')
+    tools.addPreset('read_image')
+    tools.addGlobal('ask_user_question')
+    tools.addGlobal('web_fetch')
+    tools.service.register({ name: 'cua_run_code' })
+    await host.created()
+    // The allow list names only tools the router preset's tool-fs inherits; every other inherited or global tool is masked.
+    expect(tools.rules).toHaveLength(1)
+    expect([...tools.rules[0]!.allow ?? []]).toEqual(ROUTER_TOOLS)
+    expect(new Set(tools.visible())).toEqual(new Set(['cua_run_code', 'read', 'read_image', 'orchestrator_route', 'orchestrator_read']))
+    // Host CUA's own-layer tool stays visible (restrict cannot mask it) but its call is denied; the own orchestrator_* tools
+    // and the read-only filesystem tools pass the guard.
+    expect(tools.guards.some(guard => guard({ name: 'cua_run_code', arguments: {} }) === CUA_DENIED)).toBe(true)
+    for (const name of ['read', 'read_image', 'orchestrator_route', 'orchestrator_read']) {
+      expect(tools.guards.every(guard => guard({ name, arguments: {} }) === undefined), name).toBe(true)
+    }
+    // The guard and the mask are disposers: releasing the Session lifts the CUA denial and the restriction.
+    sessions.dispose()
+    expect(tools.guards).toEqual([])
+    expect(tools.rules).toEqual([])
+  })
+})
+
+interface PromptPiece { name: string; text: string }
+interface PromptAssemblyLike { sections: PromptPiece[]; contexts: never[]; tools: never[]; variables: Record<string, never> }
+/** Run the per-Agent `system-prompt/assemble` waterfall over a fake Agent context, as DSH's loop does for its hooks. */
+async function assemblePrompt(agent: { ctx: Context }, sections: PromptPiece[]): Promise<Record<string, string>> {
+  const assembly: PromptAssemblyLike = { sections: sections.map(section => ({ ...section })), contexts: [], tools: [], variables: {} }
+  const ctx = agent.ctx as unknown as {
+    waterfall(target: object, event: string, value: PromptAssemblyLike, context: object, next: () => Promise<PromptAssemblyLike>): Promise<PromptAssemblyLike>
+  }
+  const result = await ctx.waterfall({}, 'system-prompt/assemble', assembly, {}, () => Promise.resolve(assembly))
+  return Object.fromEntries(result.sections.map(section => [section.name, section.text]))
+}
+const promptPieces = (): PromptPiece[] => [
+  { name: 'other:section', text: 'other guidance' },
+  { name: 'computer-use:dsh-cua', text: 'CUA program guidance' },
+]
+
+describe('host CUA system-prompt hiding for worker and router roles', () => {
+  it('blanks computer-use:dsh-cua for engineer and researcher workers, keeps other sections, and restores it when the plugin or Agent stops', async () => {
+    for (const kind of ['engineer', 'research'] as const) {
+      const host = await workerHarness(kind)
+      await host.created()
+      const hidden = await assemblePrompt(host.agent, promptPieces())
+      expect(hidden['computer-use:dsh-cua'], kind).toBe('')
+      expect(hidden['other:section']).toBe('other guidance')
+      if (kind === 'engineer') host.sessions.dispose()
+      else host.ctx.emit('agent/disposed', { agent: host.agent } as never)
+      const restored = await assemblePrompt(host.agent, promptPieces())
+      expect(restored['computer-use:dsh-cua'], kind).toBe('CUA program guidance')
+      expect(restored['other:section']).toBe('other guidance')
+    }
+  })
+
+  it('leaves unrelated standard Sessions and a worker subagent untouched while covering the worker itself', async () => {
+    const host = await workerHarness()
+    await host.created()
+    const makeAgent = async (id: string, header: Record<string, unknown>) => {
+      const agentCtx = new Context()
+      const agent: WorkerAgent = { id, ctx: agentCtx, status: 'idle', session: { id, header, snapshotEvents: () => [] } }
+      const scoped = scopedTools(host.ctx, agent)
+      agentCtx.reflect.provide('tools', scoped.service)
+      agentCtx.reflect.provide('skills', { register: () => () => {} })
+      agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+      host.agents.set(id, agent)
+      await host.created(agent)
+      return agent
+    }
+    const other = await makeAgent('session-standard', { agentPreset: 'standard' })
+    expect((await assemblePrompt(other, promptPieces()))['computer-use:dsh-cua']).toBe('CUA program guidance')
+    const child = await makeAgent('child-1', { agentPreset: 'standard', parentSession: 'worker-t1' })
+    expect((await assemblePrompt(child, promptPieces()))['computer-use:dsh-cua']).toBe('CUA program guidance')
+    expect((await assemblePrompt(host.agent, promptPieces()))['computer-use:dsh-cua']).toBe('')
+  })
+
+  it('blanks the section for the router Agent and restores it when the plugin stops', async () => {
+    const host = await routerHarness()
+    host.tools.addPreset('read')
+    host.tools.addPreset('read_image')
+    await host.created()
+    const hidden = await assemblePrompt(host.agent, promptPieces())
+    expect(hidden['computer-use:dsh-cua']).toBe('')
+    expect(hidden['other:section']).toBe('other guidance')
+    host.sessions.dispose()
+    expect((await assemblePrompt(host.agent, promptPieces()))['computer-use:dsh-cua']).toBe('CUA program guidance')
+  })
 })

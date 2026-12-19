@@ -129,6 +129,9 @@ it('asks the assessment only for decisions its tool accepts, which no longer inc
     AssessmentSchema.safeParse({ decision, rule_assessments: [], direction, title: 't', scope: 's', reason: 'r', ...extra }).success
   expect([result('ignore'), result('unavailable'), result('reopen'), result('stop')]).toEqual([true, true, false, false])
   expect(result('ignore', { ticket_id: 't' })).toBe(false)
+  // An accept may select the research worker preset; an unknown kind is refused.
+  expect(result('accept', { worktree_name: 'research-notes', worker_kind: 'research' })).toBe(true)
+  expect(result('accept', { worktree_name: 'research-notes', worker_kind: 'designer' })).toBe(false)
 })
 
 it('loads a window without the assessment instructions: the trigger once, cut messages with their length, and stubs for the rest',

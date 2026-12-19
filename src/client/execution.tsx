@@ -20,6 +20,11 @@ export function ExecutionStatus({ filter: current, state, reload }: {
   const { paused, load: { maxWorkers } } = state
   // Pausing uses its own block revision so toggling pause does not invalidate an open Execution settings draft.
   const pause = async () => { await call('POST executor/pause', { body: { paused: !paused } }); await reload() }
+  // Stop all ends every open Ticket; refresh both the Executor state and the visible Ticket list afterwards.
+  const stopAll = async () => {
+    await call('POST tickets/stop-all')
+    await Promise.all([reload(), reloadTickets()])
+  }
   const status = state.setup.problem ? { tone: 'warning', label: t('executorWaitingSetup') } : paused ? { tone: 'warning',
     label: t('processingPaused') }
     : { tone: 'ongoing', label: t('executorRunning') }
@@ -35,6 +40,8 @@ export function ExecutionStatus({ filter: current, state, reload }: {
       <ConfirmButton variant="outline" icon={paused ? 'play' : 'pause'} label={t(action)} title={t(action)} message={t(paused
         ? 'resumeProcessingConfirm' : 'pauseProcessingConfirm')}
         onConfirm={pause} />
+      {!state.setup.problem && <ConfirmButton variant="outline" icon="stop" label={t('stopAll')} title={t('stopAllTitle')}
+        message={t('stopAllConfirm')} onConfirm={stopAll} />}
     </div>
     <div className="dt-filters">
       {TICKET_FILTERS.map(value => <Pill key={value} active={current === value}

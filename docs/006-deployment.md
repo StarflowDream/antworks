@@ -249,7 +249,7 @@ A database migrated by a newer version cannot be opened by an older one. Rollbac
 
 ### Agent presets
 
-The worker and router presets move shell commands to the background after 5 seconds. A Session cannot load without its preset. Keep the `dsh-superagent-worker` and `dsh-superagent-router` rows in `cordis.patch.yml` while their Sessions are in use; otherwise resume fails with `agent-preset/not-found`.
+The worker preset moves shell commands to the background after 5 seconds. The router preset is read-only routing: no shell, job tools, or skills — only `read`/`read_image` from its preset plus its own `orchestrator_*` tools. A Session cannot load without its preset. Keep the `dsh-superagent-worker`, `dsh-superagent-researcher` and `dsh-superagent-router` rows in `cordis.patch.yml` while their Sessions are in use; otherwise resume fails with `agent-preset/not-found`.
 
 ## Troubleshooting
 
@@ -284,7 +284,7 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 Two windows are kept apart:
 
 - **Dispatcher window (`orchestratorSessionId`)** — the background orchestrator/main Session that receives notices, Evals and worker reports. By default superagent creates its own with an id like `orchestrator-<hash of stateDir>` and stores that id in `KV.runtime.masterId` (the stored key keeps its old name). You may name an existing window (DSH session id) as the dispatcher with profile `dsh-superagent` config `orchestratorSessionId: session-<your-window-id>`, or environment variable `DSH_SUPERAGENT_MASTER_SESSION_ID=session-<your-window-id>`.
-- **Front window (`frontSessionId`)** — the single human-facing conversation window. Set it with profile config `frontSessionId: session-<your-window-id>`; it is persisted in `KV.runtime.frontSessionId`, exposed by `GET state`, and is only a mark: the plugin never adopts it as the orchestrator, never decorates it with the router prompt/tools, and never selects `dsh-superagent-router` for it.
+- **Front window (`frontSessionId`)** — the single human-facing conversation window. Set it with profile config `frontSessionId: session-<your-window-id>`; it is persisted in `KV.runtime.frontSessionId`, exposed by `GET state`, and keeps its own preset (e.g. `standard`): the plugin never adopts it as the orchestrator, never decorates it with the router prompt/tools, and never selects `dsh-superagent-router` for it. It does receive the conversation-window runtime tool policy (`installFrontPolicy` in `src/app/front-policy.ts`): one per-Agent deny mask hides every inherited tool outside `FRONT_ALLOWED_TOOLS` (installed for an existing front Agent at startup and for later front Agents on `agent/created`, refreshed on `tools/change` and turn start, released on stop), and a guard refuses its own-layer `cua_run_code` call with `FRONT_CUA_DENIED`. Worker and router Sessions and their masks/guards are left untouched.
 
 The old config key `masterSessionId` is a deprecated compatibility alias of `orchestratorSessionId` (it names the dispatcher window, not the chat window). Priority for the dispatcher: `orchestratorSessionId` (else `masterSessionId`) config > `DSH_SUPERAGENT_MASTER_SESSION_ID` > stored `KV.runtime.masterId` > generated `orchestrator-<hash>`. Priority for the front window: `frontSessionId` config > stored `KV.runtime.frontSessionId` > empty. Empty values are ignored. Session ids must match `[A-Za-z0-9][A-Za-z0-9._:-]{0,200}`.
 
@@ -300,7 +300,7 @@ What adoption does when the named session already exists:
 - If the id is not an existing session, a new Session is created with the `dsh-superagent-router` preset and the usual title/permission setup.
 - Pick a normal `standard` window so the router's allow-list tools exist in its preset; a stripped worker preset may lack some of them and is not a supported dispatcher target.
 
-Equivalent runtime behavior is tested in `tests/master-session.spec.ts` (selection priority / adoption flag / front rejection), `tests/deployment.spec.ts` (config normalization and rejection), `tests/http.spec.ts` (`GET state` fields), and `tests/runtime.spec.ts` (dispatcher adoption, legacy alias, independent front window, refused collisions).
+Equivalent runtime behavior is tested in `tests/master-session.spec.ts` (selection priority / adoption flag / front rejection), `tests/deployment.spec.ts` (config normalization and rejection), `tests/http.spec.ts` (`GET state` fields), `tests/runtime.spec.ts` (dispatcher adoption, legacy alias, independent front window, refused collisions), and `tests/front-policy.spec.ts` (the front window's runtime tool whitelist and CUA guard).
 
 ## Background Sessions are hidden from the workspace browser (2026-12-17, DSH 0.3.0-rc.3)
 

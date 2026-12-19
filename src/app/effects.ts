@@ -17,6 +17,8 @@ export interface EffectPayloads {
   delivery: { ticketId: string }
   /** Steer a report or a candidate into the main Session; the key is the request ID. */
   relay: { text: string }
+  /** Wake the human-facing conversation window with a short notice; the key coalesces one ticket's notices of a kind, `requestId` is the relay's stable request ID. */
+  front: { text: string; requestId: string }
   /** Inject a notice into the main Session without waking it; the key names what it reports, such as `prompts`. */
   notice: { value: Record<string, unknown>; summary: string }
   /** Send a message for a Channel through its Source; the key is the message ID, whose receipt the Outbox keeps. */

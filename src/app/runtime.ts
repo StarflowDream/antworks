@@ -42,6 +42,8 @@ import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
+import { installFrontPolicy } from './front-policy.ts'
+import { installFrontControls } from './front-controls.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
@@ -146,6 +148,7 @@ export class Runtime extends Service implements SourceHost {
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), orchestratorSessionId,
+        frontSessionId: this.frontSessionId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         workerEnvironment: () => setup.workerEnvironment, bindWorkerEnvironment: agent => setup.bindWorkerEnvironment(agent),
@@ -229,6 +232,12 @@ export class Runtime extends Service implements SourceHost {
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
+    // The human-facing conversation window keeps its locked preset (e.g. standard); narrow its tool surface at
+    // runtime, both for a front Agent that already exists (plugin reload) and for one created/restored later.
+    this.disposers.push(installFrontPolicy(this.ctx, this.frontSessionId))
+    // Narrow Superagent controls for the conversation window only: status, stop, stop-all and pause/resume.
+    this.disposers.push(installFrontControls(this.ctx, this.frontSessionId,
+      { store: this.store, engine: this.engine, settings: this.settings, executor: this.executor }))
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return

@@ -2,7 +2,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
-import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { dirname } from 'node:path'
 import { z } from 'zod'
@@ -17,6 +16,7 @@ import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
+import { frontNotice } from './notices.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
@@ -32,6 +32,8 @@ export interface SessionsHost {
   readonly health: HealthEntry
   /** 后台调度（orchestrator）窗口 id；它不是主人的对话窗口（对话窗口只标记为 frontSessionId，不在这里装饰）。 */
   readonly orchestratorSessionId: string
+  /** 主人所在的对话窗口 id（默认空）；worker 报告/提问的短通知以 queue 模式唤醒它，空 id 不注册投递。 */
+  readonly frontSessionId?: string
   readonly lifetime: AbortSignal
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
@@ -51,7 +53,9 @@ export interface SessionsHost {
 interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
-export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
+export const WORKER_PRESET = 'dsh-superagent-worker', RESEARCHER_PRESET = 'dsh-superagent-researcher', ROUTER_PRESET = 'dsh-superagent-router'
+/** The Executor preset for a ticket's worker kind: only `research` selects the researcher preset; absent or unknown uses the default worker. */
+export const workerPreset = (kind: unknown): string => kind === 'research' ? RESEARCHER_PRESET : WORKER_PRESET
 declare module '@deepseek-ai/cordis' {
   interface Events {
     /** DSH's agent preset registry selected `agentPreset` for a Session. */
@@ -59,13 +63,45 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 /**
- * The DSH tools an Executor Session works with: files, search, the shell and its jobs, the web, skills, its todo list and
- * subagents. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
+ * The DSH tools an Executor Session works with: files, search, the shell and its jobs, the web, skills, its todo list,
+ * subagents, and read-only memory and Bilibili lookups. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
  * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
  * messages other Sessions, or edits documents.
  */
-const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
-  'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
+export const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
+  'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent',
+  'memory_project', 'memory_search', 'memory_read',
+  'bili_status', 'bili_search', 'bili_comments', 'bili_subtitle', 'bili_frames', 'bili_cover', 'bili_whoami']
+/** The read-only DSH tools a router keeps: its preset mounts `dsh-tool-fs` with `write: false` and `edit: false`. */
+export const ROUTER_TOOLS = ['read', 'read_image']
+/**
+ * Host CUA registers `cua_run_code` in each Agent's own tool layer, which `tools.restrict` never masks. A monotonic guard is
+ * the only way to deny the call; the router, workers and worker subagents share it, while other own-layer tools stay allowed.
+ */
+export const CUA_TOOL = 'cua_run_code'
+export const CUA_DENIED = 'CUA is not available to superagent workers or the router'
+const forbidCua = (execution?: { name?: string }): string | undefined => execution?.name === CUA_TOOL ? CUA_DENIED : undefined
+/** Host CUA's system-prompt section name; dsh-cua registers its raw or program guidance under it on the Agent's own scope. */
+export const CUA_PROMPT_SECTION = 'computer-use:dsh-cua'
+/**
+ * Withholds host CUA's system-prompt guidance from one Agent without changing the host plugin or any sibling Agent.
+ * The supported per-scope `system-prompt/assemble` waterfall runs on every assembly, whatever order host CUA registers
+ * its section in. Returning the section with empty text keeps every other section and withdraws instructions already
+ * committed to the Session (DSH's system-prompt contract: an uncommitted empty section is not sent, an admitted one is
+ * retracted). The listener is scoped by `agent.ctx` and disposed with it; the returned disposer restores the host text.
+ */
+export function hideCuaPrompt(agent: Agent): () => void {
+  return agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
+    const result = await next()
+    return {
+      ...result,
+      sections: result.sections.map(section => {
+        const candidate = section as typeof section & { retire?: boolean }
+        return candidate.name === CUA_PROMPT_SECTION && candidate.retire !== true ? { ...section, text: '' } : section
+      }),
+    }
+  }, { prepend: true })
+}
 /**
  * DSH 0.3.0-rc.3's lower-level Agent creation inputs this plugin composes for a managed Session. Its ordinary
  * sessionController.create only creates an ordinary Session; `ctx.agents.create` takes the durable `side` origin the
@@ -165,6 +201,8 @@ export class Sessions {
     // Deliver relays and notices to the main Session in the order they were queued.
     host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.orchestratorSessionId, requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
+    // Wake the human-facing conversation window in queue mode for important worker reports only.
+    host.effects.handle('front', ({ text, requestId }) => this.wakeFront(requestId, text), { ordered: true })
   }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
@@ -186,7 +224,8 @@ export class Sessions {
     ctx.inject(['agentPresets'], child => {
       child.on('agent-preset/selected', (sessionId, preset) => {
         const ticketId = ticketOfSession(sessionId), agent = ctx.agents.get(sessionId as SessionId)
-        const ours = sessionId === this.host.orchestratorSessionId ? ROUTER_PRESET : ticketId && this.host.store.tickets.get(ticketId) ? WORKER_PRESET : undefined
+        const ticket = ticketId !== undefined ? this.host.store.tickets.get(ticketId) : undefined
+        const ours = sessionId === this.host.orchestratorSessionId ? ROUTER_PRESET : ticket ? workerPreset(ticket.workerKind) : undefined
         if (!ours || preset === ours || !agent) return
         const presets = child.get('agentPresets') as { select(agent: Agent, preset: string): Promise<string> }
         presets.select(agent, ours).catch(() => {})
@@ -212,7 +251,9 @@ export class Sessions {
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      const agentPreset = role === 'worker' ? WORKER_PRESET : ROUTER_PRESET
+      const ticketId = role === 'worker' ? ticketOfSession(id) : undefined
+      const workerKind = ticketId !== undefined ? this.host.store.tickets.get(ticketId)?.workerKind : undefined
+      const agentPreset = role === 'worker' ? workerPreset(workerKind) : ROUTER_PRESET
       const hidden = hiddenSessionComposer(ctx, workspace)
       if (hidden) {
         // DSH 0.3.0-rc.3's sessionController.create has no origin request field; compose the same public lower-level
@@ -271,7 +312,26 @@ export class Sessions {
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
-  relay(requestId: string, text: string): void { this.host.effects.enqueue('relay', requestId, { text }) }
+  relay(requestId: string, text: string): void {
+    this.host.effects.enqueue('relay', requestId, { text })
+    if (!this.host.frontSessionId) return
+    const notice = frontNotice({ id: requestId, text })
+    if (notice) this.host.effects.enqueue('front', notice.key, { text: notice.text, requestId: notice.requestId })
+  }
+  /**
+   * Wakes the conversation window with `queue` (DSH `followup`, a new next turn when idle) at most once per request ID.
+   * A missing front Session is not an error: the notification is dropped, while other failures retry through `Effects`.
+   */
+  private async wakeFront(requestId: string, text: string): Promise<void> {
+    const front = this.host.frontSessionId
+    if (!front) return
+    const resolved = await this.ctx.sessionController.resolveAgent(front as SessionId)
+    if ('error' in resolved) {
+      if (resolved.error.code === 'session/not-found') return
+      throw resolved.error
+    }
+    await this.agentDelivery.send(resolved.agent, key(requestId), text, 'queue', this.host.lifetime)
+  }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
   notify(name: string, value: Record<string, unknown>, summary: string): void { this.host.effects.enqueue('notice', name, { value, summary }) }
   /** Waits for currently runnable `notice` effects to settle and returns `'injected'` if notice `name` has reached the main Session or `'pending'` if it is still queued. */
@@ -338,7 +398,8 @@ export class Sessions {
     const orchestrator = agent.id === host.orchestratorSessionId
     const ticket = orchestrator ? undefined : this.ticketOf(agent)
     if (!orchestrator && !ticket) { this.limitSubagent(agent); return }
-    if (ticket) this.host.bindWorkerEnvironment(agent)
+    // A research worker has no shell tools, so it needs no worker-shell environment binding.
+    if (ticket && ticket.workerKind !== 'research') this.host.bindWorkerEnvironment(agent)
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
@@ -351,6 +412,8 @@ export class Sessions {
       const composed = host.prompts.compose(version.config, orchestrator ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
       return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
     }, ...(orchestrator ? { complete: true } : {}) }))
+    // Host CUA's program guidance is not usable by these roles (its call is guard-denied); hide its own section per Agent.
+    binding.disposers.push(hideCuaPrompt(agent))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
     const skillScope = agent.ctx.inject(['skills'], scope => {
       binding.scope = scope
@@ -364,10 +427,10 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (orchestrator) {
-      // 2026-12-11 本地适配：这里原来写死 'bash'，Windows 上 DSH 只有 pwsh 工具，
-      // tools.restrict() 会因为「unknown global tool "bash"」直接抛错，主 Session 起不来、Eval 永远跑不到。
-      const shellTool = process.platform === 'win32' ? 'pwsh' : 'bash'
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', shellTool, 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
+      // The router preset mounts only the read-only filesystem tools; both allowed names are inherited from its tool-fs plugin.
+      // Host CUA's `cua_run_code` is the Agent's own tool, so restrict cannot mask it; the monotonic guard denies the call.
+      binding.disposers.push(agent.ctx.tools.restrict({ allow: ROUTER_TOOLS }),
+        agent.ctx.tools.guard(forbidCua),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
@@ -390,21 +453,71 @@ export class Sessions {
   /**
    * An Executor Session's tools: only the profile's work tools, which DSH requires to be known, and none once its ticket
    * ended. A failed or blocked worker keeps its tools, so a person may continue it in its Session; only automated input waits
-   * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
-   * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
+   * (see the executor). Read the tools the Agent can see through its own scope: `tools.get(name, agent)` and
+   * `tools.getAll(agent)` resolve the Agent's inherited preset and host tools through the host's `ToolsService`. Do not
+   * address a parent scope with `scopeParentOf(agent)`: a plugin's own `@deepseek-ai/dsh-scope` copy can be a different
+   * module instance from the host's (its parent map has no link for the Agent), which once produced a partial allow list
+   * and hid every preset tool. `deny` accepts names not offered yet and masks only inherited tools (the Agent's own
+   * registrations and inclusions stay visible), so mask every non-work tool visible to the Agent and refresh the mask
+   * when tools change and before each turn. A per-Agent tool registry announces availability asynchronously without
+   * emitting `tools/change`, hence the turn-start check; `agent/status` running fires before a step captures its tools.
    */
   private workOnly(agent: Agent, ticketId: string): (() => void)[] {
     const store = this.host.store
-    const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    // 2026-12-15 实测：新建 worker 时 DSH 的 preset 工具可能还没挂到 parent 作用域，allow 成了 []；
-    // 无条件 restrict({ allow: [] }) 会把 worker 的 shell 等全部遮掉，只剩本地注册的 orchestrator_* 工具（worker 报 blocked）。
-    // allow 为空时先不收紧，保留 worker preset 自带工具；非空仍照旧 restrict。
     const guard = agent.ctx.tools.guard(() => {
       const current = store.tickets.get(ticketId)
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
     })
-    return allow.length ? [agent.ctx.tools.restrict({ allow }), guard] : [guard]
+    // Host CUA's cua_run_code is registered on the worker's own layer (as are its orchestrator_* tools), so only a monotonic
+    // guard denies its call; `restrict`'s deny mask leaves it visible for that reason. Only cua_run_code is checked here.
+    const disposers: (() => void)[] = [guard, agent.ctx.tools.guard(forbidCua)]
+    // The installed peer typings predate `getAll`; hosts with the per-Agent tool model expose it at runtime.
+    const tools = agent.ctx.tools as unknown as {
+      getAll?: (scope?: unknown) => readonly { name: string }[]
+      get(name: string, scope?: unknown): unknown
+      restrict(filter: { allow?: string[]; deny?: string[] }): () => void
+    }
+    let current: { allow?: string[]; deny?: string[] } = {}
+    let restore: (() => void) | undefined
+    let syncing = false
+    const apply = (filter: { allow?: string[]; deny?: string[] }): void => {
+      const previous = restore
+      previous?.()
+      restore = undefined
+      try {
+        restore = tools.restrict(filter)
+        current = filter
+      } catch {
+        // A concurrent registry change can reject the new mask; keep the previous one and retry on the next signal.
+        if (previous !== undefined) {
+          try { restore = tools.restrict(current) } catch { /* the ticket guard still applies */ }
+        }
+      }
+    }
+    const sync = (): void => {
+      if (syncing) return
+      syncing = true
+      try {
+        if (typeof tools.getAll === 'function') {
+          let visible: readonly { name: string }[]
+          try { visible = tools.getAll(agent) } catch { return }
+          const denied = current.deny ?? []
+          const added = visible.map(tool => tool.name).filter(name => !WORK_TOOLS.includes(name) && !denied.includes(name))
+          if (added.length > 0) apply({ deny: [...denied, ...added] })
+        } else {
+          // Older host without `getAll`: keep only the work tools the Agent can see; the Agent scope resolves inherited ones.
+          const allow = WORK_TOOLS.filter(name => tools.get(name, agent) !== undefined)
+          const known = current.allow ?? []
+          if (allow.length > 0 && allow.some(name => !known.includes(name))) apply({ allow })
+        }
+      } finally { syncing = false }
+    }
+    sync()
+    disposers.push(() => { restore?.(); restore = undefined })
+    // Tools registered or removed after decoration, a restriction or root change: refresh the inherited mask.
+    disposers.push(this.ctx.on('tools/change', () => { sync() }))
+    disposers.push(this.ctx.on('agent/status', ({ agent: subject, status }) => { if (subject === agent && status === 'running') sync() }))
+    return disposers
   }
   /**
    * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's

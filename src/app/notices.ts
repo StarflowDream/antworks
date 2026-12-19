@@ -127,3 +127,54 @@ export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' |
   if (report.state === 'progress' && !report.answers) return undefined
   return resultRelay(ticket, report.state, report.summary, report.answers)
 }
+/** A short notification for the human-facing conversation window, derived from a relay meant for the dispatcher. */
+export interface FrontNotice {
+  /** The coalescing key in `Effects`: consecutive notices of one ticket and kind replace a waiting one instead of piling up. */
+  key: string
+  /** The stable request ID of the relay, so a retried delivery wakes the conversation window at most once. */
+  requestId: string
+  /** Human-readable Chinese text for the conversation window, never the dispatcher's raw JSON relay. */
+  text: string
+}
+/** Chinese state wording for the worker reports that may wake the conversation window; progress, waiting and follow-ups are absent. */
+const FRONT_REPORT_STATES: Record<string, string> = {
+  ready: '完成，待查看结果',
+  blocked: '被阻塞，需要你处理',
+  failed: '失败，需要你处理',
+  dropped: '已放弃',
+}
+const FRONT_CHARS = 300
+const flat = (value: string): string => {
+  const text = value.replace(/\s+/g, ' ').trim()
+  return text.length > FRONT_CHARS ? `${text.slice(0, FRONT_CHARS)}…` : text
+}
+/**
+ * Builds the short Chinese wake-up notice the conversation window receives for a worker report relay: `ready`, `blocked`,
+ * `failed` and `dropped` results, and an attention question. Routine `progress` reports, `waiting` reports, answers and
+ * `follow_up` messages return `undefined`, as do malformed relays.
+ */
+export function frontNotice(relay: Relay): FrontNotice | undefined {
+  let parsed: unknown
+  try { parsed = JSON.parse(relay.text) } catch { return undefined }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const payload = parsed as Record<string, unknown>
+  const card = payload.ticket && typeof payload.ticket === 'object' && !Array.isArray(payload.ticket) ? payload.ticket as Record<string, unknown> : {}
+  const ticketId = typeof card.ticket_id === 'string' ? card.ticket_id : ''
+  const title = typeof card.title === 'string' && card.title.trim() ? flat(card.title) : (ticketId || '未命名工单')
+  const lines = (head: string): string[] => [head, ...ticketId ? [`工单：${ticketId}`] : []]
+  if (payload.kind === 'worker_attention') {
+    const attention = card.attention && typeof card.attention === 'object' && !Array.isArray(card.attention)
+      ? card.attention as Record<string, unknown> : {}
+    const question = typeof attention.question === 'string' && attention.question.trim() ? flat(attention.question) : '（请查看工单里的待答问题）'
+    const [head, ...rest] = lines(`【Superagent 需要你答复】${title}`)
+    return { key: `front:${ticketId || relay.id}:attention`, requestId: relay.id,
+      text: [head!, '状态：等待你的答复', `问题：${question}`,
+        '处理：向主人确认后调用 superagent_answer 回传答复；非本机信箱来源请在原渠道回答。', ...rest].join('\n') }
+  }
+  if (payload.kind !== 'worker_report' || typeof payload.state !== 'string' || !(payload.state in FRONT_REPORT_STATES)) return undefined
+  const state = payload.state
+  const summary = typeof payload.summary === 'string' && payload.summary.trim() ? flat(payload.summary) : ''
+  const [head, ...rest] = lines(`【Superagent 工单进展】${title}`)
+  return { key: `front:${ticketId || relay.id}:${state}`, requestId: relay.id,
+    text: [head!, `状态：${FRONT_REPORT_STATES[state]}（${state}）`, ...summary ? [`摘要：${summary}`] : [], ...rest].join('\n') }
+}

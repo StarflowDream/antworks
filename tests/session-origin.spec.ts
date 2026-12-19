@@ -6,7 +6,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ROUTER_PRESET, Sessions, WORKER_PRESET, type SessionsHost } from '../src/app/sessions.ts'
+import { RESEARCHER_PRESET, ROUTER_PRESET, Sessions, WORKER_PRESET, workerPreset, type SessionsHost } from '../src/app/sessions.ts'
 
 afterEach(() => { vi.restoreAllMocks() })
 
@@ -58,7 +58,7 @@ interface HostFixture {
 }
 
 /** A host shaped like DSH 0.3.0-rc.3: ctx.agents.create, workspace.attachSession, preset resolve/mount, agentDefaultModel. */
-function rc3Host(): HostFixture & {
+function rc3Host(tickets?: Record<string, { id: string; workerKind?: unknown }>): HostFixture & {
   created: ReturnType<typeof vi.fn>
   attachSession: ReturnType<typeof vi.fn>
   presets: { resolve: ReturnType<typeof vi.fn>; mount: ReturnType<typeof vi.fn> }
@@ -105,7 +105,7 @@ function rc3Host(): HostFixture & {
     llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) },
   }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
-  const sessions = makeSessions(ctx, agents)
+  const sessions = makeSessions(ctx, agents, tickets)
   return { ctx, sessions, agents, controller, permissionPresets, created, attachSession, presets, workspace, selection }
 }
 
@@ -143,9 +143,9 @@ function legacyHost(caps: { agentsCreate?: boolean; attachSession?: boolean; pre
   return { ctx, sessions, agents, controller, permissionPresets, attachSession, agentsCreate }
 }
 
-function makeSessions(ctx: Context, agents: Map<string, FakeAgent>): Sessions {
+function makeSessions(ctx: Context, agents: Map<string, FakeAgent>, tickets: Record<string, { id: string; workerKind?: unknown }> = { t1: { id: 't1' } }): Sessions {
   const store = {
-    tickets: { get: (id: string) => id === 't1' ? { id: 't1' } : undefined },
+    tickets: { get: (id: string) => tickets[id] },
     settings: () => ({ eval: { model: null }, executor: { model: null } }),
     get: vi.fn(() => undefined), set: vi.fn(), keys: vi.fn(() => []),
   }
@@ -276,5 +276,23 @@ describe('hidden managed Sessions', () => {
     // preserveExisting keeps the human's title and permission preset.
     expect(host.controller.rename).not.toHaveBeenCalled()
     expect(host.permissionPresets.set).not.toHaveBeenCalled()
+  })
+
+  it('selects the researcher preset by ticket workerKind, with legacy and unknown kinds falling back to the worker preset', async () => {
+    expect(workerPreset('research')).toBe(RESEARCHER_PRESET)
+    for (const kind of ['engineer', undefined, 'mystery', 'RESEARCH']) expect(workerPreset(kind)).toBe(WORKER_PRESET)
+    const host = rc3Host({ t1: { id: 't1' }, research: { id: 'research', workerKind: 'research' }, odd: { id: 'odd', workerKind: 'mystery' } })
+    const research = await host.sessions.ensure('worker-research', 'work/research', 'Research notes', 'worker')
+    expect(host.created).toHaveBeenCalledTimes(1)
+    expect(host.created.mock.calls[0]![0].meta).toEqual({ cwd: 'canonical:work/research-resolved', origin: 'side', agentPreset: RESEARCHER_PRESET })
+    expect(host.presets.resolve).toHaveBeenCalledWith(RESEARCHER_PRESET)
+    expect(host.presets.mount).toHaveBeenCalledWith(research.ctx, RESEARCHER_PRESET)
+    expect(research.session.header).toMatchObject({ origin: 'side', agentPreset: RESEARCHER_PRESET })
+    for (const [sessionId, cwd, title] of [['worker-t1', 'work/legacy', 'Legacy'], ['worker-odd', 'work/odd', 'Odd']] as const) {
+      const agent = await host.sessions.ensure(sessionId, cwd, title, 'worker')
+      expect(agent.session.header).toMatchObject({ origin: 'side', agentPreset: WORKER_PRESET })
+    }
+    expect(host.created.mock.calls.slice(1).map(call => (call[0] as { meta: { agentPreset: string } }).meta.agentPreset))
+      .toEqual([WORKER_PRESET, WORKER_PRESET])
   })
 })

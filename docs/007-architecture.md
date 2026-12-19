@@ -322,7 +322,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
-| `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
+| `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay`; `frontNotice` builds the conversation-window wake-up text for important worker reports |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
 | `src/app/migration.ts` | The schema 11 migration: one step from schema 10 that writes every stored record in its current shape |
@@ -335,6 +335,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
+| `src/app/front-policy.ts` | `FRONT_ALLOWED_TOOLS` and `installFrontPolicy`: the human-facing conversation window's runtime tool whitelist (a per-Agent deny mask computed from the tools the Agent sees) and its `cua_run_code` guard |
+| `src/app/front-controls.ts` | `installFrontControls`, `superagentStatus`, `stopTicket` and `stopAllOpen`: the conversation window's narrow `superagent_status` / `superagent_stop` / `superagent_stop_all` / `superagent_pause` tools, registered on the front Agent only and shared with the stop-all HTTP route |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
@@ -452,6 +454,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
+| `tests/front-policy.spec.ts` | The conversation window's runtime whitelist: deny mask over the visible tool surface, install for an existing or later front Agent, refresh for late tools, replacement/release on reload and dispose, the front CUA guard, and other roles left untouched |
+| `tests/front-controls.spec.ts` | The conversation window's narrow Superagent controls: registration on the front Agent only and release on unload, live status stages/reports/Attention/load, single stop, stop-all through the tool and HTTP route, and pause without cancelling a running worker turn |
+| `tests/front-wake.spec.ts` | Wake-ups of the idle conversation window for ready/blocked/failed/dropped worker reports and attention questions, quiet progress/follow_up relays, idempotent retries, coalescing keys, and an empty or missing front Session left harmless |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
@@ -521,15 +526,13 @@ The main Session has 14 application tools:
 
 Settings saves select `policy`, `eval`, `executor`, `pause`, or `source`; the last also names its Source id. A prompt save with `preview: true` composes text without saving.
 
-The main Session also has DeepSeek Harness's `skill`, `bash`, `read`, `read_image`, `job_output`, `job_list` and `job_kill`. Avoiding code reads is a prompt rule, not a tool restriction.
+The main Session has only `read` and `read_image` from its router preset (plus its own `orchestrator_*` tools). It has no `skill`, shell, or job tools. Host CUA's own-layer `cua_run_code` remains visible but a monotonic guard refuses the call with `CUA_DENIED`.
 
 ### Presets and wait limits
 
-New main Sessions use `dsh-superagent-router` (`ROUTER_PRESET`). Shell commands and job waits return after 5 seconds. If the Web UI selects another preset before the first turn, `Sessions` restores this preset, or `WORKER_PRESET` for a worker.
+New main Sessions use `dsh-superagent-router` (`ROUTER_PRESET`), a read-only routing preset without shell, job tools, or skills. If the Web UI selects another preset before the first turn, `Sessions` restores this preset, or the worker preset chosen from `workerKind` (`dsh-superagent-worker` by default, `dsh-superagent-researcher` for research) for a worker.
 
-The `noWait` guard in `src/app/sessions.ts` refuses main-Session shell commands that invoke `sleep` at a command position, shell `timeoutMs` above 30 seconds, and `job_output` waits above 5 seconds. Reports and job results arrive automatically, so waiting only delays incoming candidates.
-
-Existing main Sessions on `standard` also need explicit timeouts for foreground commands and job waits; otherwise that preset's defaults hold the step for 60 and 30 seconds respectively. The host determines the current preset through `presetForSession`, falls back to the Session projection or header, and assumes `standard` if it cannot read the value.
+Existing main Sessions adopted from `standard` can still contain shell and job tools. The `noWait` guard in `src/app/sessions.ts` refuses main-Session shell commands that invoke `sleep` at a command position, shell `timeoutMs` above 30 seconds, and `job_output` waits above 5 seconds; adopted Sessions also get the `ROUTER_TOOLS` mask and the `forbidCua` guard. Reports and job results arrive automatically, so waiting only delays incoming candidates. In that legacy case explicit timeouts still matter: the standard preset's defaults hold the step for 60 and 30 seconds respectively. The host determines the current preset through `presetForSession`, falls back to the Session projection or header, and assumes `standard` if it cannot read the value.
 
 ### Executor tools
 
@@ -547,6 +550,10 @@ Each Executor has six application tools:
 A hand-back returns `queued: false` if another Ticket still owns the message, or this Ticket never owned it. For example, a bot message went to Eval independently.
 
 The worker preset is defined in `cordis.patch.yml` and selected through `WORKER_PRESET`. `WORK_TOOLS` in `src/app/sessions.ts` retains available file, search, shell, job, web, skill, todo and subagent tools. Workers do not receive tools for asking or presenting to a person, changing the profile, scheduling work outside worker slots, starting or messaging other Sessions, or editing external documents. Tool calls are refused after the Ticket ends.
+
+### Conversation window tools
+
+The human-facing conversation window (`frontSessionId`) keeps whatever preset DSH gave it (an already-started Session cannot switch presets). `installFrontPolicy` in `src/app/front-policy.ts` narrows its inherited tools at runtime: for the existing front Agent at plugin start and every later `agent/created` for that Session id, a single `restrict({ deny })` lists the tools visible to `tools.getAll(agent)` (or `schemas(agent)`) that are not in `FRONT_ALLOWED_TOOLS`; the mask is refreshed on `tools/change` and when the Agent starts a turn. Allowed tools that arrive later are never denied. Host CUA's `cua_run_code` sits in the Agent's own (unmaskable) layer, so a per-Agent guard refuses its call with `FRONT_CUA_DENIED`. A reload or repeated `agent/created` disposes the previous mask and guard (through a process-wide map keyed by the Agent, shared across plugin copies) before computing the new one, and `Runtime.stop` disposes them; other Sessions, including workers and the router, are never addressed.
 
 ### Result shapes and assessment context
 

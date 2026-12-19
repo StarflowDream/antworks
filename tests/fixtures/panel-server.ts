@@ -339,6 +339,12 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.tickets.open = []; server.person = server.person.filter(ticket => ticket.id !== params.id)
     return { stopped: true }
   } },
+  'POST tickets/stop-all': { answer: () => {
+    const open = [...server.tickets.open, ...server.person]
+    server.tickets.open = []; server.person = []
+    const results = open.map(ticket => ({ ticket_id: ticket.id, title: ticket.title, stopped: true, outcome: 'stopped' }))
+    return { total: results.length, stopped: results.length, failed: 0, results }
+  } },
   'POST executor/pause': { body: true, answer: ({ body }) => {
     server.settings = { ...server.settings, paused: body.paused }
     server.revisions.pause = (server.revisions.pause ?? 0) + 1

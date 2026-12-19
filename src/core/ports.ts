@@ -1,5 +1,5 @@
 /** Ports the core depends on. Sources, policies, assessors, executors, and channels are project-specific. */
-import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, Strength, Thread, Ticket, TicketEndBy, TicketOutcome, Trigger }
+import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, Strength, Thread, Ticket, TicketEndBy, TicketOutcome, Trigger, WorkerKind }
   from './model.ts'
 import type { Reason } from './reasons.ts'
 
@@ -42,10 +42,11 @@ export type AssessmentOutcome =
   | { kind: 'unavailable'; reason: string | Reason; audit?: Record<string, unknown> }
   /**
    * An accept: `rules` the assessment matched, `name` the ticket's requested short name, `note` a routing note for its
-   * worker, and `dependsOn` existing tickets that must end successfully before this ticket's first Assignment starts.
+   * worker, `workerKind` the worker type (default `engineer`), and `dependsOn` existing tickets that must end successfully
+   * before this ticket's first Assignment starts.
    */
   | { kind: 'accept'; title: string; scope: string; reason: string | Reason; acknowledgement?: string; rules?: string[]; audit?: Record<string, unknown>;
-    name?: string; note?: string; dependsOn?: string[] }
+    name?: string; note?: string; workerKind?: WorkerKind; dependsOn?: string[] }
   | { kind: 'stop'; ticketId: string; reason: string | Reason; audit?: Record<string, unknown> }
 
 /** Semantic judgement. `request` queues the assessment, idempotently per `evalId`; the outcome returns through `Engine.decide`. */

@@ -4,7 +4,7 @@ import { act } from 'react'
 import { expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, all, find, tab, click, type, text, field, at } from './fixtures/panel.tsx'
-import { MEMBER, server, ticketSummary, threadSummary } from './fixtures/panel-server.ts'
+import { MEMBER, problemOf, server, ticketSummary, threadSummary } from './fixtures/panel-server.ts'
 
 usePanel()
 it('lists Tickets under Execution by who they wait on, with the Executor state and its pause as an action', async () => {
@@ -48,6 +48,67 @@ it('stops an open Ticket from its page after confirmation', async () => {
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('停止“修复回归”')
   await click(zh.confirm)
   expect(server.requests.some(request => request.path === 'tickets/t1/stop' && request.method === 'POST')).toBe(true)
+})
+
+it('stops all open Tickets from the Execution status line after confirmation and refreshes state and the list', async () => {
+  await mount()
+  await click(zh['tab.execution'])
+  expect(all('.dt-status-line button').map(button => button.textContent)).toContain(zh.stopAll)
+  const loads = () => ({
+    state: server.requests.filter(request => request.path === 'state').length,
+    tickets: server.requests.filter(request => request.path === 'tickets?state=open&limit=20').length,
+  })
+  const before = loads()
+  await click(zh.stopAll)
+  expect(server.requests.some(request => request.path === 'tickets/stop-all')).toBe(false)
+  const dialog = document.querySelector('[role="dialog"]')
+  expect(dialog?.textContent).toContain(zh.stopAllTitle)
+  expect(dialog?.textContent).toContain(zh.stopAllConfirm)
+  for (const wording of ['运行中', '排队', '等待人', '已结束']) expect(zh.stopAllConfirm).toContain(wording)
+  // Cancelling calls nothing and leaves the view as it was.
+  await click(zh.cancel)
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(server.requests.some(request => request.path === 'tickets/stop-all')).toBe(false)
+  expect(loads()).toEqual(before)
+  // Confirming stops everything, then reloads both the Executor state and the Ticket list.
+  await click(zh.stopAll)
+  await click(zh.confirm)
+  expect(server.requests.filter(request => request.path === 'tickets/stop-all')).toMatchObject([{ method: 'POST' }])
+  expect(loads().state).toBeGreaterThan(before.state)
+  expect(loads().tickets).toBeGreaterThan(before.tickets)
+  expect(text()).toContain(zh.none)
+})
+
+it('keeps Stop all available with no open Ticket listed, so person-waiting Tickets can be cleared', async () => {
+  server.tickets.open = []
+  await mount()
+  await click(zh['tab.execution'])
+  expect(text()).toContain(zh.none)
+  expect(all('.dt-status-line button').map(button => button.textContent)).toContain(zh.stopAll)
+  await click(zh.stopAll)
+  await click(zh.confirm)
+  expect(server.requests.some(request => request.path === 'tickets/stop-all' && request.method === 'POST')).toBe(true)
+  expect(server.person).toEqual([])
+})
+
+it('hides Stop all while the deployment check reports a problem', async () => {
+  server.setup = { ...server.setup, problem: problemOf('agentCliUnset') }
+  await mount()
+  await click(zh['tab.execution'])
+  expect(text()).toContain(zh.executorWaitingSetup)
+  expect(all('.dt-status-line button').map(button => button.textContent)).not.toContain(zh.stopAll)
+  expect(find(zh.pauseProcessing)).toBeTruthy()
+})
+
+it('reports a failed Stop all through the panel toast and keeps the confirmation open', async () => {
+  await mount()
+  await click(zh['tab.execution'])
+  server.down = true
+  await click(zh.stopAll)
+  await click(zh.confirm)
+  expect(document.querySelector('.dt-toast')?.textContent).toBe(zh.hostNotRunning)
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(zh.stopAllConfirm)
+  server.down = false
 })
 
 it('shows a Ticket with its stage, its Mandate details with the Trigger and Decision behind it, its Threads, and the rest behind disclosures', async () => {

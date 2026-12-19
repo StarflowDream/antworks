@@ -271,6 +271,9 @@ export interface PolicyEffect {
 export type TicketEndBy = 'executor' | 'human'
 /** How a ticket ended: with its result, with its pull request merged or closed unmerged, with nothing to do, or stopped by a person. */
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
+/** How a ticket's Executor Session works: the default engineering worker or the research-only worker. */
+export const WORKER_KINDS = ['engineer', 'research'] as const
+export type WorkerKind = typeof WORKER_KINDS[number]
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
 export interface Attention { id: string; question: string; triggerId?: string }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
@@ -279,6 +282,8 @@ export interface Ticket {
   title: string
   decisionId: string
   mandate: Mandate
+  /** The worker type chosen at accept; older tickets without it, and unknown values, use `engineer`. */
+  workerKind?: WorkerKind
   /** The Channels of the messages it was accepted from, which its replies go to. */
   channels: ChannelRef[]
   /** When, by whom, and how the ticket ended, with a person's or the host's reason beyond the outcome; an open ticket has none. */
@@ -313,6 +318,9 @@ export interface Ticket {
   /** The latest failed delivery of an Input to its worker, until a delivery succeeds. */
   delivery?: { error: string; at: string }
 }
+/** The worker kind a ticket or accept outcome selects; absent, legacy and unknown values fall back to `engineer`. */
+export const workerKindOf = (value: { workerKind?: unknown } | undefined): WorkerKind =>
+  value?.workerKind === 'research' ? 'research' : 'engineer'
 /**
  * A Thread a ticket follows, by its key: `own` when the ticket opened it, such as its own pull request, and when and how it
  * closed. `followsDone` holds once no Thread of its own is open, or, when the ticket has no `own` Thread, once every followed
