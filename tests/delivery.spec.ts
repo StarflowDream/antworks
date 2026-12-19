@@ -26,11 +26,13 @@ function fixture(history: UserMessage[] = []) {
   const send = (id = 'request', mode: 'queue' | 'steer' = 'steer') => delivery.send(agent, id, '{"event_id":"event"}', mode, signal.signal)
   const inject = (id: string, summary: string) => delivery.send(agent, id, '{"settings_saved":"policy"}', { inject: summary }, signal.signal)
   const holds = (id: string) => delivery.holds(agent, id)
+  const consumed = (id: string) => delivery.consumed(agent, id)
+  const state = (id: string) => delivery.state(agent, id)
   const consume = (message: UserMessage) => {
     inbox.nextStep.splice(0); inbox.nextTurn.splice(0)
     ctx.emit('session/event', agent.session, event(message))
   }
-  return { agent, agents, inbox, steer, followup, injected, open, read, close, flush, send, inject, holds, consume, signal }
+  return { agent, agents, inbox, steer, followup, injected, open, read, close, flush, send, inject, holds, consumed, state, consume, signal }
 }
 
 it.each(['queue', 'steer'] as const)('delivers %s as an orchestrator relay, deduplicating pending and consumed messages', async mode => {
@@ -143,4 +145,30 @@ it('tells whether the Session holds a message: one waiting in its inbox, one it 
   expect([f.inbox.nextStep.length, await f.holds('request')]).toEqual([0, true])
   const restored = fixture([f.steer.mock.calls[0]![0]])
   expect([await restored.holds('request'), await restored.holds('other')]).toEqual([true, false])
+})
+
+it('reports consumed only after user/message, never for a message still pending in the inbox or merely held', async () => {
+  const f = fixture()
+  expect(await f.state('request')).toBe('absent')
+  expect(await f.consumed('request')).toBe(false)
+  await f.send('request', 'queue')
+  const pending = f.followup.mock.calls[0]![0]
+  // Queued and still in the host inbox: holds is true, but that is not consumed.
+  expect(await f.holds('request')).toBe(true)
+  expect(await f.consumed('request')).toBe(false)
+  expect(await f.state('request')).toBe('pending')
+  f.consume(pending)
+  expect(await f.consumed('request')).toBe(true)
+  expect(await f.state('request')).toBe('consumed')
+  // A restored Session sees the same user/message id in persisted history as consumed, not pending.
+  const restored = fixture([pending])
+  expect(await restored.consumed('request')).toBe(true)
+  expect(await restored.state('request')).toBe('consumed')
+  // A message dropped from the inbox without ever becoming user/message is absent, not consumed and not pending.
+  const dropped = fixture()
+  await dropped.send('request', 'queue')
+  dropped.inbox.nextTurn.length = 0
+  expect(await dropped.holds('request')).toBe(false)
+  expect(await dropped.consumed('request')).toBe(false)
+  expect(await dropped.state('request')).toBe('absent')
 })

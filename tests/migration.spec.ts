@@ -650,10 +650,10 @@ it('migrates schema 11 to 12 only: backfills open attention once, keeps closed t
   expect(store.questions.listByTicket('t-closed')).toEqual([])
   expect(store.questions.get('q-closed')).toBeUndefined()
   expect(store.tickets.get('t-plain')!.attention).toBeUndefined()
-  // No fact, notice, wake, cursor or command is written; the old front effect is neither replayed nor rewritten.
+  // No fact, notice, wake, cursor or command is written; the retired front effect is removed on open, never replayed.
   expect(store.flow.listAfter(0)).toEqual([])
   for (const table of ['flow_fact', 'notice', 'wake', 'bridge_cursor', 'command']) expect(rowCount(store.db, table)).toBe(0)
-  expect(store.db.prepare('SELECT kind, key, value, seq, generation, attempts, error, due, since FROM effect').all()).toEqual([legacyEffect])
+  expect(store.db.prepare('SELECT kind, key, value, seq, generation, attempts, error, due, since FROM effect').all()).toEqual([])
   // Calling the backfill directly and upgrading from schema 11 again add nothing.
   migrateTo12(store)
   migrateTo12(store)
@@ -668,7 +668,7 @@ it('migrates schema 11 to 12 only: backfills open attention once, keeps closed t
   expect(rowCount(again.db, 'question')).toBe(3)
   expect(again.questions.listByTicket('t-report')).toEqual([reportQuestion])
   expect(again.tickets.get('t-report')).toEqual(tickets[3])
-  expect(again.db.prepare('SELECT kind, key, value FROM effect').all()).toEqual([{ kind: legacyEffect.kind, key: legacyEffect.key, value: legacyEffect.value }])
+  expect(again.db.prepare('SELECT kind, key, value FROM effect').all()).toEqual([])
   again.close()
 })
 
@@ -706,8 +706,7 @@ it('upgrades schema 10 straight to 12: backfills open attention from report.at o
   expect(store.tickets.get('t10-report')!.attention).toEqual({ id: 'q10-report', question: 'Which branch?', triggerId: 'trig-10' })
   expect(store.tickets.get('t10-closed')!.attention).toEqual({ id: 'q10-closed', question: 'Closed question?', triggerId: 'trig-11' })
   for (const table of ['flow_fact', 'notice', 'wake', 'bridge_cursor', 'command']) expect(rowCount(store.db, table)).toBe(0)
-  expect(store.db.prepare('SELECT kind, key, value FROM effect ORDER BY seq').all()).toEqual([{ kind: 'front', key: 'front:t10-report:attention',
-    value: JSON.stringify({ text: 'old front wake', requestId: 'r-old' }) }])
+  expect(store.db.prepare('SELECT kind, key, value FROM effect ORDER BY seq').all()).toEqual([])
   migrateTo12(store)
   expect(rowCount(store.db, 'question')).toBe(2)
   store.close()

@@ -16,7 +16,6 @@ import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
-import { frontNotice } from './notices.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
@@ -32,8 +31,6 @@ export interface SessionsHost {
   readonly health: HealthEntry
   /** 后台调度（orchestrator）窗口 id；它不是主人的对话窗口（对话窗口只标记为 frontSessionId，不在这里装饰）。 */
   readonly orchestratorSessionId: string
-  /** 主人所在的对话窗口 id（默认空）；worker 报告/提问的短通知以 queue 模式唤醒它，空 id 不注册投递。 */
-  readonly frontSessionId?: string
   readonly lifetime: AbortSignal
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
@@ -202,8 +199,6 @@ export class Sessions {
     // Deliver relays and notices to the main Session in the order they were queued.
     host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.orchestratorSessionId, requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
-    // Wake the human-facing conversation window in queue mode for important worker reports only.
-    host.effects.handle('front', ({ text, requestId }) => this.wakeFront(requestId, text), { ordered: true })
   }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
@@ -312,26 +307,20 @@ export class Sessions {
   }
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
-  /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
+  /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. It never notifies the front window. */
   relay(requestId: string, text: string): void {
     this.host.effects.enqueue('relay', requestId, { text })
-    if (!this.host.frontSessionId) return
-    const notice = frontNotice({ id: requestId, text })
-    if (notice) this.host.effects.enqueue('front', notice.key, { text: notice.text, requestId: notice.requestId })
   }
   /**
-   * Wakes the conversation window with `queue` (DSH `followup`, a new next turn when idle) at most once per request ID.
-   * A missing front Session is not an error: the notification is dropped, while other failures retry through `Effects`.
+   * Delivers one FrontBridge digest to the human-facing Agent through AgentDelivery's queue path (DSH `followup`), at
+   * most once per request id. Only FrontBridge calls this for front wakes.
    */
-  private async wakeFront(requestId: string, text: string): Promise<void> {
-    const front = this.host.frontSessionId
-    if (!front) return
-    const resolved = await this.ctx.sessionController.resolveAgent(front as SessionId)
-    if ('error' in resolved) {
-      if (resolved.error.code === 'session/not-found') return
-      throw resolved.error
-    }
-    await this.agentDelivery.send(resolved.agent, key(requestId), text, 'queue', this.host.lifetime)
+  async deliverWake(agent: Agent, requestId: string, text: string): Promise<void> {
+    await this.agentDelivery.send(agent, requestId, text, 'queue', this.host.lifetime)
+  }
+  /** Host consumption state of `requestId` for `agent`: consumed only after a host user/message, never for pending inbox. */
+  deliveryState(agent: Agent, requestId: string): Promise<'consumed' | 'pending' | 'absent'> {
+    return this.agentDelivery.state(agent, requestId)
   }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
   notify(name: string, value: Record<string, unknown>, summary: string): void { this.host.effects.enqueue('notice', name, { value, summary }) }

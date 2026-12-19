@@ -562,6 +562,8 @@ export interface WakeRecord {
   next_attempt_at?: string
   last_checked_at?: string
   lease_until?: string
+  /** The pump instance that owns `lease_until`; an expired-lease takeover checks it before overwriting a wake. */
+  lease_owner?: string
   created_at: string
   accepted_at?: string
   consumed_at?: string

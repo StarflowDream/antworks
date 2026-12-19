@@ -62,6 +62,22 @@ export class AgentDelivery {
     const id = messageId(requestId)
     return (await this.history(agent)).ids.has(id) || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
   }
+  /**
+   * Whether the host took `requestId` into a step: a `user/message` with that id is in live events or persisted history.
+   * A message still waiting in the inbox is not consumed; `holds` mixes both and must not be used for this question.
+   */
+  async consumed(agent: Agent, requestId: string): Promise<boolean> {
+    return (await this.history(agent)).ids.has(messageId(requestId))
+  }
+  /**
+   * The host state of `requestId`: `consumed` once a matching `user/message` happened (live or restored history),
+   * `pending` while the message is held in the agent's inbox, and `absent` when the host has neither.
+   */
+  async state(agent: Agent, requestId: string): Promise<'consumed' | 'pending' | 'absent'> {
+    const id = messageId(requestId)
+    if ((await this.history(agent)).ids.has(id)) return 'consumed'
+    return [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id) ? 'pending' : 'absent'
+  }
   /** Delivers once to the selected inbox, or injects into history without waking the agent, and flushes Session persistence before acknowledging the producer. */
   async send(agent: Agent, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, signal: AbortSignal, authorize?: () => void,
     accepted?: () => void): Promise<void> {

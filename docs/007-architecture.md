@@ -30,9 +30,9 @@ flowchart TB
 
 `Runtime` is the composition root; it contains no domain rules. Its constructor locks the state directory, opens the Store and builds each component. If construction fails, it closes the Store and releases the lock.
 
-Startup registers management routes and runs Setup. After setup resolves, it installs Session and Executor hooks, ensures the main Session exists, starts Policy syncs, resumes interrupted Assignments, and starts passes and effects. `ready` marks completion of startup.
+Startup registers management routes and runs Setup. After setup resolves, it installs Session and Executor hooks, ensures the main Session exists, starts Policy syncs, resumes interrupted Assignments, and starts passes, effects and the FrontBridge pump. `ready` marks completion of startup.
 
-Shutdown cancels turns, waits for passes, effects and agents, restores the legacy process-wide worker environment when that fallback was used, closes the Store and releases the lock. Source plugins inject Runtime as the `orchestrator` service through the narrow `SourceHost` interface.
+Shutdown cancels turns, stops the FrontBridge pump and releases its unaccepted lease, waits for passes, effects, the Bridge and agents, restores the legacy process-wide worker environment when that fallback was used, closes the Store and releases the lock. Source plugins inject Runtime as the `orchestrator` service through the narrow `SourceHost` interface.
 
 | Part | Module | Does |
 | --- | --- | --- |
@@ -158,6 +158,7 @@ Its interfaces are grouped by purpose:
 - **Source metadata:** `threads.describe` and `threads.patchMeta` update Source-owned Thread metadata.
 - **Settings:** `settings`, `saveSettings`, `blockRevision` and `settingsHistory`. Settings and prompts use numbered `Versions` (`src/app/versions.ts`).
 - **Outbox receipts:** `replyStatus` and `receipts`, written only by Outbox. Receipt operations are `get`, `waiting`, `behind`, `add`, `settle` and `withdraw`. `behind` checks whether an earlier message for the same Ticket and conversation is waiting with fewer than three failures. A withdrawn message settles with `channelGone` or `channelIgnored`. Read queries expose failed and dropped replies through `failingReplies`, `droppedReplies` and `droppedSince`.
+- **Flow and FrontBridge repositories:** `flow` appends and lists `flow_fact`; `questions` stores the single live Question per Ticket; `bridge` (`src/app/bridge-store.ts`) reads and writes FrontBridge's `notice` current entries per `(consumer_id, coalesce_key)`, `wake` attempts and `bridge_cursor`. `exclusive` runs one immediate write transaction across connections (nested calls reuse the savepoint); `afterCommit` queues callbacks after the outermost commit, and `onFlowChanged` kicks FrontBridge after a new fact commits. Opening a database deletes pending legacy `effect` rows of kind `front`, so an old front wake never replays.
 - **Typed key-value records:** `get`, `set`, `delete` and `keys`, using entries from `KV`.
 
 `afterCommit` runs an action only after the transaction commits, never after rollback. Runtime reads records in their stored shape; the schema 11 migration converts older supported records at startup.
@@ -180,6 +181,16 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 | `reply` | Outbox | Sends a message for a Channel through its Source, after the earlier messages of its Ticket to its conversation that have not failed three times; withdrawing the message cancels it | 1, none while paused | 5 s doubling to 300 s; one whose Source is off, or behind an earlier message, tries again after 5 s |
 
 Each kind has a health entry under its name. It reports an error once one of its effects failed three times in a row, except `delivery`, whose failures show on their Ticket instead. Relays keep their order, and so do notices; a failed one holds back the later ones of its kind.
+
+### FrontBridge
+
+`FrontBridge` (`src/app/front-bridge.ts`) is the only owner of `notice`, `wake` and `bridge_cursor` and the only exit that wakes or notifies the human-facing conversation window. Domain transactions append `flow_fact` only; the Bridge consumes those facts with a monotonic `seq` cursor in its own `Store.exclusive` transaction and folds them deterministically into current notices at `ticket:<ticketId>:attention` and `ticket:<ticketId>:status`:
+
+- `task.ready`, `task.blocked`, `task.failed` and the terminal `task.completed/merged/stopped/cancelled/dropped` facts create or replace the status notice; a terminal fact also invalidates a still-pending attention notice for the same Ticket. `task.progress`, `task.waiting`, `task.resumed`, `attention.resolved`, and `answer.accepted/delivered/read` are quiet: they update notice state/description (or cursor only for progress/waiting/submitted/pause facts) and never create a wake. `answer.delivery_failed` reopens its attention notice as must-wake, and `attention.raised` replaces a previous question's pointer at the attention key. Every material update increments the notice `revision`; replaying facts already applied does not advance it because each notice records the fact `seq` it reflects.
+- A notice is only a pointer, never task truth. Before building or sending a digest the pump re-reads the current Ticket and Question rows: an attention notice is live only while its Ticket is open and its Question is `open` (or `delivery_failed`); a status notice must match the current Ticket ending (`outcome`/`at`) or the latest Assignment's current report (`state`/`at`). Stale notices are marked `resolved`/`superseded`/`cancelled`/`expired` (or `resolved` while an answer is in flight) and removed from the digest; a wake whose references all became stale is cancelled without a host call. If the domain changed after folding and before the host became idle, the pre-send revalidation still filters it.
+- `pump()` runs only through the injected `FrontBridgeAdapter`. The real Runtime adapter resolves the configured front Agent from `ctx.agents.get(frontSessionId)` (never the dispatcher or a worker), checks the host's live `agent.status` (`idle` or `running`) right before delivery, and sends only when it is `idle` through the shared `AgentDelivery` in queue mode (`followup`). A busy front receives zero host calls; only the projection/cursor and a scheduled wake change. The adapter returns `accepted` only after the host accepted the message and persistence flushed; `busy`/`unavailable` do not count as attempts. The digest is one pointer-only text listing at most 8 ticket groups (priority order, same-ticket notices merged, same-key facts already coalesced into one notice) with `notice_id`/`revision`/`ticket_id`/`question_id`/`version` coordinates, short previews, and hints to read current state through `superagent_status` and answer through the currently available `superagent_answer` tool schema. Overflow adds `另有 N 项…`; no raw fact JSON is included.
+- Wake delivery uses request id `flow:<wakeId>` and host message id `dsh-superagent:flow:<wakeId>`. A single active wake per consumer is guarded by a SQLite `lease_until`/`lease_owner` in the wake row; an expired lease can be taken over once, and only the current owner records `accepted`. `queued_host` means the host accepted the message; it becomes `consumed` only when the host's matching `user/message` is observed in live events or restored history (`AgentDelivery.consumed`/`state`; never `holds`, which also counts pending inbox messages). Consumption marks only still-matching notice revisions `consumed`; changed revisions remain pending for the next wake. Host failure retries the same wake/message id with exponential backoff; an unread/lost `queued_host` message is retried with the same id after the timeout, and after the attempt limit the wake becomes `dead`, its queued notices return to `pending`, the single-flight slot is freed and a fresh wake id is allowed after a cooldown. Missing front Agents keep notices and a scheduled wake with `front_unavailable` on the `front` health entry; a rebuilt front window with another Session id receives the pending digest. Restart recovery reads the wake and the host history; a consumed message is not resent. Tests use a controllable fake adapter and clock; the rc.4 real-host S1 timing and consumption path are still a real-run gate, not claimed by these unit tests.
+- The old `front` effect kind, `frontNotice` and `Sessions.relay`'s front enqueue are retired; the orchestrator's `relay`/`notice` effects remain. Pending legacy `effect` rows of kind `front` are deleted when the Store opens and never run. The Bridge does not implement P3's TaskService query/answer/control surface: its digest points at the currently registered `superagent_*` tools and current Store coordinates. P1 currently emits no `task.submitted`, `pause.changed` or `answer.delivery_failed` facts (the first two fold to cursor only; `answer.delivery_failed` is handled when P3's answer failure path emits it).
 
 ### Sources
 
@@ -239,7 +250,7 @@ Validation inherits an omitted base from the saved override, drops removed parts
 
 For workers and their subagents, `decorate`/`limitSubagent` bind the worker environment to the Session's preset-scoped shell executor (`ctx.agentPresets.serviceFor(agent, 'shell')`). `install` also wraps DSH's `tools/execute` waterfall with an `AsyncLocalStorage` marker while a worker-tree tool call dispatches; the scoped executor's `resolve` adds the environment overlay only for those calls. Host Sessions, unrelated agents and concurrent calls on a shared `standard` preset executor therefore keep the operator's environment without `process.env` ever being changed.
 
-`prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
+`prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects; `relay` never notifies the front window. `src/app/notices.ts` defines their content. `deliverWake` is the FrontBridge-only queue delivery through the shared `AgentDelivery`; `deliveryState` reports the host's `consumed`/`pending`/`absent` state for a request id, where only a host `user/message` counts as consumed. `AgentDelivery` also exposes `consumed` and `state` for the same distinction.
 
 Each model request binds the Session to the current prompt revision. The revisions it used are stored durably: `promptVersion` identifies the active one and `mayRead` restricts which versions a worker can inspect. Registrations are tracked in one map per agent.
 
@@ -322,11 +333,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
-| `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay`; `frontNotice` builds the conversation-window wake-up text for important worker reports |
-| `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
+| `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay`; no front-window notice construction (FrontBridge owns that) |
+| `src/app/store.ts` | The Store, `Receipt`, a message of the outbox, `FlowDatabase`, `exclusive`, `onFlowChanged`, and its `flow`/`questions`/`bridge` repositories; legacy `front` effect rows are deleted on open |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
 | `src/app/migration.ts` | The schema 11 migration: one step from schema 10 that writes every stored record in its current shape |
-| `src/app/effects.ts` | Effects |
+| `src/app/effects.ts` | Effects; the retired `front` kind is gone |
 | `src/app/versions.ts` | `Versions`: a record kept as numbered snapshots with a pointer to the current one, for the settings and the prompts |
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
 | `src/app/settings.ts` | Settings |
@@ -334,10 +345,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
-| `src/app/sessions.ts` | Sessions |
+| `src/app/sessions.ts` | Sessions; `deliverWake` and `deliveryState` are the FrontBridge host path (no front effect handler or `relay` front enqueue) |
+| `src/app/bridge-store.ts` | `createBridgeRepository` and the FrontBridge-owned notice, wake and cursor rows in SQLite |
+| `src/app/front-bridge.ts` | `FrontBridge`, `FrontBridgeAdapter` and `FRONT_CONSUMER`: fold `flow_fact` into notices, revalidate against Ticket/Question truth, and deliver one pointer digest through the host AgentDelivery queue path with lease, retry, timeout/dead-letter and consumption tracking |
 | `src/app/front-policy.ts` | `FRONT_ALLOWED_TOOLS` and `installFrontPolicy`: the human-facing conversation window's runtime tool whitelist (a per-Agent deny mask computed from the tools the Agent sees); `cua_run_code` is whitelisted and keeps host CUA's own per-application approval (no local guard) |
 | `src/app/front-controls.ts` | `installFrontControls`, `superagentStatus`, `stopTicket` and `stopAllOpen`: the conversation window's narrow `superagent_status` / `superagent_stop` / `superagent_stop_all` / `superagent_pause` tools, registered on the front Agent only and shared with the stop-all HTTP route |
-| `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
+| `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session; `consumed`/`state` distinguish a host `user/message` from a pending inbox message |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
 | `src/app/master-session.ts` | `pickMasterSessionId`: chooses the background dispatcher (orchestrator) window id from explicit config/environment, the stored id or the generated fallback; reports whether an existing window's title/permissions are adopted and refuses an id that names the human-facing `frontSessionId` |
@@ -418,6 +431,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/flow-domain.spec.ts` | The P1b flow layer on a real Store: `task.*` facts and Questions written in the same transaction as reports, retries and ends, answer inputs delivered and read, atomic rollback when a fact cannot be appended, and the Runtime passing its Store flow and Question repositories to the Engine and Executor |
+| `tests/front-bridge.spec.ts` | The P2 FrontBridge on a real Store with a fake host adapter and clock: quiet-progress cursor folding, busy zero-delivery then one pointer digest, same-key/same-ticket merging and overflow, pre-delivery revalidation after answers/resolutions/ticket ends/version changes/stale pointers, `answer.accepted` quiet updates and `answer.delivery_failed` reopen, exponential retry on the same wake/message id, queued_host timeout with host dedup, dead-letter and cooldown/new wake id, restart/consumed/lost-message recovery, SQLite lease contention and front rebuild |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
@@ -442,7 +456,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/queue.spec.ts` | The Runtime's work through the effect queue, and what earlier versions stored |
 | `tests/followups.spec.ts` | A person's follow-up on a Ticket's Thread: its notice to the main Session, the tools that act on it, what a burst costs; a worker's hand-back and context follow, and the main Session's note |
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
-| `tests/delivery.spec.ts` | `AgentDelivery` |
+| `tests/delivery.spec.ts` | `AgentDelivery`: idempotent queue/steer/inject delivery, history paging, pending versus consumed (`consumed`/`state`) and durability retries |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
@@ -458,7 +472,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
 | `tests/front-policy.spec.ts` | The conversation window's runtime whitelist: deny mask over the visible tool surface, install for an existing or later front Agent, refresh for late tools, replacement/release on reload and dispose, `cua_run_code` whitelisted with no local CUA guard or prompt hiding, and other roles left untouched |
 | `tests/front-controls.spec.ts` | The conversation window's narrow Superagent controls: registration on the front Agent only and release on unload, live status stages/reports/Attention/load, single stop, stop-all through the tool and HTTP route, and pause without cancelling a running worker turn |
-| `tests/front-wake.spec.ts` | Wake-ups of the idle conversation window for ready/blocked/failed/dropped worker reports and attention questions, quiet progress/follow_up relays, idempotent retries, coalescing keys, and an empty or missing front Session left harmless |
+| `tests/front-wake.spec.ts` | Runtime wiring of FrontBridge: busy front gets zero host deliveries, idle front gets one pointer digest for a ready report or attention question, progress/follow_up relays never wake the front, `superagent_status` reads the same domain truth, workers/master never receive the digest, missing front keeps a scheduled wake with `front_unavailable`, and legacy pending `front` effects are retired and never replayed |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
@@ -483,8 +497,14 @@ One SQLite file, `<stateDir>/orchestrator.sqlite`, which only the Store opens.
 | `thread` | Threads: Subscriptions, the Tickets that follow it for context, queued Triggers, the Eval in progress, the count of its expiries and `meta`; the generated columns `active`, set while Triggers are queued or an Eval runs, and `subscribed`, its Source while a Ticket subscribes to it | Engine; Sources write `meta` |
 | `ticket` | Tickets with their Mandate, origin, execution, Assignments, Channels, Inputs and the Threads they follow; the generated columns `open`, set while it has not ended, and `active`, set while Inputs are undelivered or the latest Assignment is pending or running | Engine |
 | `decision` | Decisions, by Thread | Engine |
-| `effect` | The effect queue: per kind and key, the payload, its order, failed attempts with the last error, and when it is due | Effects; the schema 11 migration queues what earlier versions kept for the main Session |
+| `effect` | The effect queue: per kind and key, the payload, its order, failed attempts with the last error, and when it is due; retired `front` rows are deleted when the Store opens so they never replay | Effects; the schema 11 migration queues what earlier versions kept for the main Session |
 | `outbox` | The receipt of each message for a Channel, by id, with the Ticket it is for and its `status`, `pending`, `sent` or `dropped`, kept so an id is never queued twice; for a dropped message, when and why, as the generated column `dropped`, its time, and a reason code. A message that waits has a `reply` effect, which holds its attempts | The Outbox |
+| `flow_fact` | Append-only domain facts: `seq` monotonic id, unique `event_id`, `kind`, `ticket_id`, `question_id`, `occurred_at` and the JSON fact value (schema version, wake/priority, title/summary, source/coalesce references, small payload) | Engine domain commands through `Store.flow.append` in their transaction |
+| `question` | One current Question record per id with its ticket, version, text, status/timestamps; generated `live_ticket` plus a unique index enforces at most one non-terminal Question per Ticket | Engine/domain answer, report, retry and end transactions through `Store.questions` |
+| `notice` | FrontBridge's current entry per `(consumer_id, coalesce_key)`: notice id, topic kind, ticket/question pointer, state, revision, must-wake/priority, payload, timestamps | FrontBridge only |
+| `wake` | FrontBridge's delivery attempts: wake id, consumer, snapshot of included notice revisions, resolved front session/message id, state, attempts/backoff, lease owner/expiry and timestamps | FrontBridge only |
+| `bridge_cursor` | FrontBridge's monotonic folded `flow_fact.seq` per logical consumer | FrontBridge only |
+| `command` | Control-command audit ledger reserved for the P3 TaskService (id, tool, actor, target snapshot, decision, status, result, timestamps); currently unused by P2 | P3 TaskService |
 | `kv` | Every other record, by key | The part that names it |
 
 A generated column is computed from its row's JSON and is empty outside its set, and each has an index over its set, so a pass reads only active work. A database that predates a column gets it when the Store opens it.

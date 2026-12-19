@@ -7,6 +7,7 @@ import { key, threadKey, type ChannelRef, type Decision, type FlowRepository, ty
 import { KV, type Family, type Key } from '../kv.ts'
 import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
 import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, migrateTo12, tooOld } from './migration.ts'
+import { createBridgeRepository, type FlowBridgeRepository } from './bridge-store.ts'
 import { Versions } from './versions.ts'
 import { storeReads } from './store-read.ts'
 import {
@@ -60,6 +61,8 @@ export class Store implements Repositories {
   readonly flow: FlowRepository
   /** Question records (`question`); at most one per ticket may have a non-terminal status. */
   readonly questions: QuestionRepository
+  /** FrontBridge-owned notice, wake and cursor rows; written by FrontBridge only. */
+  readonly bridge: FlowBridgeRepository
   /**
    * Opens or creates the SQLite database at `path`, migrating schema 10 (through 11) and schema 11 to schema 12 in a
    * single transaction, and creating the local flow tables when absent.
@@ -69,9 +72,12 @@ export class Store implements Repositories {
   constructor(path: string, private readonly report: (error: unknown) => void = () => {}) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
+    // Two Store connections (tests or an overlapping reload) may contend for the same state database: wait for the writer.
+    this.db.exec('PRAGMA busy_timeout = 5000')
     this.read = storeReads(this.db)
     this.flow = createFlowRepository(this)
     this.questions = createQuestionRepository(this)
+    this.bridge = createBridgeRepository(this)
     try {
       chmodSync(path, 0o600)
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
@@ -105,6 +111,8 @@ export class Store implements Repositories {
             migrateTo12(this)
           }
           if (version !== SCHEMA_VERSION) this.set(KV.store.schema, SCHEMA_VERSION)
+          // Retired legacy `front` wake effects never replay: FrontBridge is the only front-window delivery exit.
+          this.db.exec("DELETE FROM effect WHERE kind = 'front'")
         })
       } catch (error) {
         if (!migrating) throw error
@@ -169,6 +177,32 @@ export class Store implements Repositories {
     return value
   }
   /**
+   * Runs `operation` under an immediate write transaction when not already inside one, so two connections cannot both
+   * read a lease as free and then write it. Nested calls reuse the caller's savepoint. Post-commit callbacks run after
+   * the outermost commit, as with `atomic`.
+   */
+  exclusive<T>(operation: () => T): T {
+    if (this.depth) return this.atomic(operation)
+    this.db.exec('BEGIN IMMEDIATE')
+    this.depth = 1
+    this.committed[0] = []
+    let value: T
+    try {
+      value = operation()
+      this.depth = 0
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.depth = 0
+      this.committed.length = 0
+      try { this.db.exec('ROLLBACK') } catch { /* the failed statement may already have rolled the transaction back */ }
+      throw error
+    }
+    const actions = this.committed[0]!.splice(0)
+    this.committed.length = 0
+    for (const action of actions) { try { action() } catch (error) { this.report(error) } }
+    return value
+  }
+  /**
    * Schedules `action` to run once the outermost transaction commits, or immediately if outside a transaction;
    * callbacks queued inside a transaction that rolls back are discarded and never run.
    * Use `afterCommit` for immediate in-memory follow-ups to a committed write (such as refreshing health or cancelling an in-memory turn) that cannot wait for the effect queue and need not survive a restart; use `Effects` for durable side effects that must survive a crash.
@@ -176,6 +210,18 @@ export class Store implements Repositories {
   afterCommit(action: () => void): void {
     if (this.depth) this.committed[this.depth - 1]!.push(action)
     else action()
+  }
+  private readonly flowListeners = new Set<() => void>()
+  /** Subscribes to committed new `flow_fact` rows (FrontBridge scheduling signal); returns an unsubscribe function. */
+  onFlowChanged(listener: () => void): () => void {
+    this.flowListeners.add(listener)
+    return () => { this.flowListeners.delete(listener) }
+  }
+  /** Wakes flow-fact watchers after a fact committed. */
+  flowChanged(): void {
+    for (const listener of [...this.flowListeners]) {
+      try { listener() } catch (error) { this.report(error) }
+    }
   }
   /** Reads a typed KV record by its key in `KV`. */
   get<V>(name: Key<V>): V | undefined {
@@ -311,6 +357,9 @@ export type { ChannelRef }
 export interface FlowDatabase {
   readonly db: DatabaseSync
   atomic<T>(operation: () => T): T
+  /** Optional post-commit hook; Store supplies it so FrontBridge can be kicked right after a fact commits. */
+  afterCommit?(action: () => void): void
+  flowChanged?(): void
 }
 
 /**
@@ -500,6 +549,7 @@ export function createFlowRepository(store: FlowDatabase): FlowRepository {
     const seq = Number(info.lastInsertRowid)
     const saved: FlowFact = { ...fact, seq }
     db.prepare('UPDATE flow_fact SET value = ? WHERE seq = ?').run(JSON.stringify(saved), seq)
+    store.afterCommit?.(() => store.flowChanged?.())
     return saved
   })
   return {

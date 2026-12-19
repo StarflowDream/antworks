@@ -42,6 +42,7 @@ import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
+import { FrontBridge, type FrontBridgeAdapter, type FrontTarget } from './front-bridge.ts'
 import { installFrontPolicy } from './front-policy.ts'
 import { installFrontControls } from './front-controls.ts'
 import { Settings } from './settings.ts'
@@ -53,6 +54,51 @@ import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
+
+/**
+ * The real host seam for FrontBridge: resolves only the configured front Agent from `ctx.agents` (never the
+ * dispatcher or a worker), re-checks its live `idle | running` status right before queue delivery, sends through the
+ * shared AgentDelivery (`followup` in queue mode), and reports consumption strictly from host history (`user/message`).
+ */
+function frontBridgeAdapter(ctx: Context, sessions: Sessions, frontId: string): FrontBridgeAdapter {
+  const current = (): { agent: Agent; target: FrontTarget } | undefined => {
+    if (!frontId) return undefined
+    const agent = ctx.agents.get(frontId as SessionId)
+    if (!agent || agent.id !== frontId) return undefined
+    return { agent, target: { sessionId: agent.id, status: agent.status } }
+  }
+  return {
+    target: () => current()?.target,
+    send: async (target, input) => {
+      const found = current()
+      if (!found || found.target.sessionId !== target.sessionId) return 'unavailable'
+      if (found.target.status !== 'idle') return 'busy'
+      try {
+        await sessions.deliverWake(found.agent, input.requestId, input.text)
+      } catch (error) {
+        // A front Agent disposed during the handoff is a missing window, not a failed wake; other failures retry.
+        if (!current()) return 'unavailable'
+        throw error
+      }
+      return 'accepted'
+    },
+    messageState: async (target, requestId) => {
+      const found = current()
+      if (!found || found.target.sessionId !== target.sessionId) return 'absent'
+      return sessions.deliveryState(found.agent, requestId)
+    },
+    subscribe: listener => {
+      if (!frontId) return () => {}
+      const offs = [
+        ctx.on('agent/status', ({ agent }) => { if (agent.id === frontId) listener() }),
+        ctx.on('agent/created', ({ agent }) => { if (agent.id === frontId) listener() }),
+        ctx.on('agent/disposed', ({ agent }) => { if (agent.id === frontId) listener() }),
+        ctx.on('session/event', (session, event) => { if (session.id === frontId && event.type === 'user/message') listener() }),
+      ]
+      return () => { for (const off of offs) { try { off() } catch { /* plugin unloading */ } } }
+    },
+  }
+}
 
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
@@ -67,6 +113,8 @@ export class Runtime extends Service implements SourceHost {
   readonly sources: SourceRegistry
   readonly commands: Commands
   readonly sessions: Sessions
+  /** The only owner of front-window notices, wakes and delivery consumption tracking. */
+  readonly bridge: FrontBridge
   readonly settings: Settings
   readonly executor: DshExecutor
   readonly assessor: MasterAssessor
@@ -148,11 +196,16 @@ export class Runtime extends Service implements SourceHost {
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), orchestratorSessionId,
-        frontSessionId: this.frontSessionId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         workerEnvironment: () => setup.workerEnvironment, bindWorkerEnvironment: agent => setup.bindWorkerEnvironment(agent),
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+      this.bridge = new FrontBridge({
+        store, adapter: frontBridgeAdapter(ctx, sessions, this.frontSessionId),
+        health: board.claim('front', { state: 'ready', detail: 'Nothing waiting', at: now() }),
+        now: () => Date.now(),
+        logger: (message, error) => ctx.logger.warn('dsh-superagent front bridge: %s%s', message, error !== undefined ? ` (${String(error)})` : ''),
+      })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
@@ -251,6 +304,7 @@ export class Runtime extends Service implements SourceHost {
     this.executor.resume()
     this.passes.start()
     this.effects.start()
+    this.bridge.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   private httpHost(): HttpHost {
@@ -266,13 +320,13 @@ export class Runtime extends Service implements SourceHost {
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
-    this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
+    this.closingFlag = true; const passes = this.passes.stop(); const bridgeStopping = this.bridge.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
       const ids = [this.orchestratorSessionId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
-      await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
+      await Promise.allSettled([passes, this.effects.drain(), bridgeStopping, ...agents.map(agent => agent.whenIdle())])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await this.executor.shutdown()
       this.executor.dispose()
