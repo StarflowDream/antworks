@@ -335,7 +335,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
-| `src/app/front-policy.ts` | `FRONT_ALLOWED_TOOLS` and `installFrontPolicy`: the human-facing conversation window's runtime tool whitelist (a per-Agent deny mask computed from the tools the Agent sees) and its `cua_run_code` guard |
+| `src/app/front-policy.ts` | `FRONT_ALLOWED_TOOLS` and `installFrontPolicy`: the human-facing conversation window's runtime tool whitelist (a per-Agent deny mask computed from the tools the Agent sees); `cua_run_code` is whitelisted and keeps host CUA's own per-application approval (no local guard) |
 | `src/app/front-controls.ts` | `installFrontControls`, `superagentStatus`, `stopTicket` and `stopAllOpen`: the conversation window's narrow `superagent_status` / `superagent_stop` / `superagent_stop_all` / `superagent_pause` tools, registered on the front Agent only and shared with the stop-all HTTP route |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
@@ -417,6 +417,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | Test | Covers |
 | --- | --- |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
+| `tests/flow-domain.spec.ts` | The P1b flow layer on a real Store: `task.*` facts and Questions written in the same transaction as reports, retries and ends, answer inputs delivered and read, atomic rollback when a fact cannot be appended, and the Runtime passing its Store flow and Question repositories to the Engine and Executor |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
@@ -454,7 +455,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
-| `tests/front-policy.spec.ts` | The conversation window's runtime whitelist: deny mask over the visible tool surface, install for an existing or later front Agent, refresh for late tools, replacement/release on reload and dispose, the front CUA guard, and other roles left untouched |
+| `tests/front-policy.spec.ts` | The conversation window's runtime whitelist: deny mask over the visible tool surface, install for an existing or later front Agent, refresh for late tools, replacement/release on reload and dispose, `cua_run_code` whitelisted with no local CUA guard or prompt hiding, and other roles left untouched |
 | `tests/front-controls.spec.ts` | The conversation window's narrow Superagent controls: registration on the front Agent only and release on unload, live status stages/reports/Attention/load, single stop, stop-all through the tool and HTTP route, and pause without cancelling a running worker turn |
 | `tests/front-wake.spec.ts` | Wake-ups of the idle conversation window for ready/blocked/failed/dropped worker reports and attention questions, quiet progress/follow_up relays, idempotent retries, coalescing keys, and an empty or missing front Session left harmless |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
@@ -526,7 +527,7 @@ The main Session has 14 application tools:
 
 Settings saves select `policy`, `eval`, `executor`, `pause`, or `source`; the last also names its Source id. A prompt save with `preview: true` composes text without saving.
 
-The main Session has only `read` and `read_image` from its router preset (plus its own `orchestrator_*` tools). It has no `skill`, shell, or job tools. Host CUA's own-layer `cua_run_code` remains visible but a monotonic guard refuses the call with `CUA_DENIED`.
+The main Session has only `read` and `read_image` from its router preset (plus its own `orchestrator_*` tools). It has no `skill`, shell, or job tools. Host CUA's own-layer `cua_run_code` remains visible but a monotonic guard refuses the call with `CUA_DENIED`, and its `computer-use:dsh-cua` guidance is withheld.
 
 ### Presets and wait limits
 
@@ -549,11 +550,11 @@ Each Executor has six application tools:
 
 A hand-back returns `queued: false` if another Ticket still owns the message, or this Ticket never owned it. For example, a bot message went to Eval independently.
 
-The worker preset is defined in `cordis.patch.yml` and selected through `WORKER_PRESET`. `WORK_TOOLS` in `src/app/sessions.ts` retains available file, search, shell, job, web, skill, todo and subagent tools. Workers do not receive tools for asking or presenting to a person, changing the profile, scheduling work outside worker slots, starting or messaging other Sessions, or editing external documents. Tool calls are refused after the Ticket ends.
+The worker preset is defined in `cordis.patch.yml` and selected through `WORKER_PRESET`. `WORK_TOOLS` in `src/app/sessions.ts` retains available file, search, shell, job, web, skill, todo, subagent and host CUA tools. Workers and their subagents keep `cua_run_code` (listed in `WORK_TOOLS` so the deny mask never hides it) and host CUA's `computer-use:dsh-cua` guidance; the host CUA plugin enforces each call's per-application approval through `userQuestions`, not a local guard. Workers do not receive tools for asking or presenting to a person, changing the profile, scheduling work outside worker slots, starting or messaging other Sessions, or editing external documents. Tool calls are refused after the Ticket ends.
 
 ### Conversation window tools
 
-The human-facing conversation window (`frontSessionId`) keeps whatever preset DSH gave it (an already-started Session cannot switch presets). `installFrontPolicy` in `src/app/front-policy.ts` narrows its inherited tools at runtime: for the existing front Agent at plugin start and every later `agent/created` for that Session id, a single `restrict({ deny })` lists the tools visible to `tools.getAll(agent)` (or `schemas(agent)`) that are not in `FRONT_ALLOWED_TOOLS`; the mask is refreshed on `tools/change` and when the Agent starts a turn. Allowed tools that arrive later are never denied. Host CUA's `cua_run_code` sits in the Agent's own (unmaskable) layer, so a per-Agent guard refuses its call with `FRONT_CUA_DENIED`. A reload or repeated `agent/created` disposes the previous mask and guard (through a process-wide map keyed by the Agent, shared across plugin copies) before computing the new one, and `Runtime.stop` disposes them; other Sessions, including workers and the router, are never addressed.
+The human-facing conversation window (`frontSessionId`) keeps whatever preset DSH gave it (an already-started Session cannot switch presets). `installFrontPolicy` in `src/app/front-policy.ts` narrows its inherited tools at runtime: for the existing front Agent at plugin start and every later `agent/created` for that Session id, a single `restrict({ deny })` lists the tools visible to `tools.getAll(agent)` (or `schemas(agent)`) that are not in `FRONT_ALLOWED_TOOLS`; the mask is refreshed on `tools/change` and when the Agent starts a turn. Allowed tools that arrive later are never denied. `cua_run_code` is in `FRONT_ALLOWED_TOOLS`: the window keeps host CUA's guidance and has no local CUA guard, so host CUA's own per-application approval decides whether a call runs. A reload or repeated `agent/created` disposes the previous mask (through a process-wide map keyed by the Agent, shared across plugin copies) before computing the new one, and `Runtime.stop` disposes it; other Sessions, including workers and the router, are never addressed.
 
 ### Result shapes and assessment context
 

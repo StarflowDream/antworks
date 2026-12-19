@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
-import { FRONT_ALLOWED_TOOLS, FRONT_CUA_DENIED } from '../src/app/front-policy.ts'
+import { FRONT_ALLOWED_TOOLS } from '../src/app/front-policy.ts'
 import { CUA_DENIED, RESEARCHER_PRESET, ROUTER_TOOLS, WORKER_PRESET, WORK_TOOLS } from '../src/app/sessions.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
@@ -1711,17 +1711,18 @@ it('gives an explicit ticket\'s worker a prompt without the limits of an inferre
   expect(sections.get(sessionId)!.text({})).not.toContain(mandateInstructions({ strength: 'inferred' }))
 })
 
-it('denies host CUA calls to the main Session, workers and worker subagents, leaves other tools alone, and lifts the guard on stop', async () => {
+it('denies host CUA calls to the hidden router only, leaves workers and worker subagents callable, and lifts the guard on stop', async () => {
   const { sessionId } = await acceptedTicket()
   const cua = { name: 'cua_run_code', arguments: { code: 'console.log(1)' } }
   const read = { name: 'read', arguments: { file_path: 'README.md' } }
   const route = { name: 'orchestrator_route', arguments: { decisions: [] } }
   const report = { name: 'orchestrator_report', arguments: { state: 'progress', summary: 'x', human_action: null } }
-  // The router, a worker and its subagents can no longer call the host's own CUA tool; their own tools and read still pass.
+  // The hidden router cannot call host CUA; workers and worker subagents keep cua_run_code callable (host CUA owns the
+  // per-application approval), and their own tools and read still pass.
   expect(guards.get(runtime.masterId)!(cua)).toBe(CUA_DENIED)
   expect(guards.get(runtime.masterId)!(read)).toBeUndefined()
   expect(guards.get(runtime.masterId)!(route)).toBeUndefined()
-  expect(guards.get(sessionId)!(cua)).toBe(CUA_DENIED)
+  expect(guards.get(sessionId)!(cua)).toBeUndefined()
   expect(guards.get(sessionId)!(read)).toBeUndefined()
   expect(guards.get(sessionId)!(report)).toBeUndefined()
   const create = controller.create as (options: { sessionId: string }) => Promise<void>
@@ -1729,7 +1730,7 @@ it('denies host CUA calls to the main Session, workers and worker subagents, lea
   const child = agents.get('child-cua')! as unknown as { session: { header: { parentSession?: string } } }
   child.session.header = { parentSession: sessionId }
   await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
-  expect(guards.get('child-cua')!(cua)).toBe(CUA_DENIED)
+  expect(guards.get('child-cua')!(cua)).toBeUndefined()
   expect(guards.get('child-cua')!(read)).toBeUndefined()
   expect(guards.get('child-cua')!(report)).toBeUndefined()
   // A Session that is not one of the superagent's roles keeps its CUA tool: the guard is scoped, not global.
@@ -2086,14 +2087,16 @@ it('keeps the front conversation window separate: it is persisted, exposed, neve
   expect(runtime.frontSessionId).toBe(front)
   expect(runtime.adoptMaster).toBe(false)
   // The front window is not decorated as orchestrator or worker: no router prompt section or rename. Its runtime tool
-  // policy keeps only the conversation-window whitelist: one deny mask over inherited tools, and the CUA guard.
+  // policy keeps only the conversation-window whitelist: one deny mask over inherited tools, cua_run_code whitelisted,
+  // and no local CUA guard (the host CUA plugin owns per-application approval).
   const frontRules = restricts.get(front) as { allow?: string[]; deny?: string[] }[]
   expect(frontRules).toHaveLength(1)
   expect(frontRules[0]!.allow).toBeUndefined()
   expect(frontRules[0]!.deny).toEqual(expect.arrayContaining(['bash', 'schedule_create', 'session_create', 'session_send_message', 'feishu_doc_edit']))
   expect(frontRules[0]!.deny!.filter(name => FRONT_ALLOWED_TOOLS.includes(name))).toEqual([])
-  expect(guards.get(front)!({ name: 'cua_run_code', arguments: {} })).toBe(FRONT_CUA_DENIED)
-  expect(guards.get(front)!({ name: 'read', arguments: {} })).toBeUndefined()
+  expect(FRONT_ALLOWED_TOOLS).toContain('cua_run_code')
+  expect(frontRules[0]!.deny).not.toContain('cua_run_code')
+  expect(guards.has(front)).toBe(false)
   expect(sections.has(front)).toBe(false)
   // The dispatcher's own router mask is independent of the front window's mask.
   expect(restricts.get(runtime.orchestratorSessionId)).toEqual([{ allow: ROUTER_TOOLS }])
@@ -2110,9 +2113,9 @@ it('keeps the front conversation window separate: it is persisted, exposed, neve
   expect(runtime.frontSessionId).toBe(front)
   expect(runtime.orchestratorSessionId).not.toBe(front)
   expect(runtime.orchestratorSessionId).toMatch(/^orchestrator-/)
-  // A reload re-installs the policy over the persisted front window: still one deny mask and one CUA guard.
+  // A reload re-installs the policy over the persisted front window: still one deny mask and no CUA guard.
   expect(restricts.get(front)).toHaveLength(1)
-  expect(guards.get(front)!({ name: 'cua_run_code', arguments: {} })).toBe(FRONT_CUA_DENIED)
+  expect(guards.has(front)).toBe(false)
 })
 
 it('refuses to adopt the front window as dispatcher when the environment or stored state names it, falling back with a visible warning', async () => {

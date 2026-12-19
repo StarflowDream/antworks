@@ -583,6 +583,7 @@ describe('worker tool restriction', () => {
     const offered = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'todo_write']
     for (const name of offered) tools.addPreset(name)
     for (const name of ['ask_user_question', 'plugin_manager', 'schedule_create']) tools.addGlobal(name)
+    tools.service.register({ name: 'cua_run_code' })
     await host.created()
     expect(tools.rules.every(rule => rule.allow === undefined)).toBe(true)
     expect(tools.visible()).toEqual(expect.arrayContaining([...offered, 'orchestrator_report']))
@@ -590,12 +591,16 @@ describe('worker tool restriction', () => {
     const deny = tools.rules.flatMap(rule => [...rule.deny ?? []])
     expect(deny).toEqual(expect.arrayContaining(['ask_user_question', 'plugin_manager', 'schedule_create']))
     expect(deny.filter(name => WORK_TOOLS.includes(name))).toEqual([])
+    // Research workers keep host CUA too, with no local guard: per-application approval belongs to the host CUA plugin.
+    expect(deny).not.toContain('cua_run_code')
+    expect(tools.visible()).toContain('cua_run_code')
+    expect(tools.guards.some(guard => guard({ name: 'cua_run_code', arguments: {} }) === CUA_DENIED)).toBe(false)
     expect(host.bindWorkerEnvironment).not.toHaveBeenCalled()
     // The preset offers no shell, job, subagent or skill tool; the deny mask never requires them.
     for (const name of ['bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'subagent', 'skill']) expect(tools.visible()).not.toContain(name)
   })
 
-  it('adds only read-only memory and Bilibili lookups to the work tools, keeping mutating tools and CUA out', async () => {
+  it('adds only read-only memory and Bilibili lookups to the work tools, keeping mutating tools out and CUA available', async () => {
     // The host plugins register these tools globally (meow-memory / dsh-memory-own and dsh-bili-scroll), and DSH's
     // ToolsService.view inherits every global tool for the worker preset; only WORK_TOOLS decides which stay unmasked.
     const readOnly = ['memory_project', 'memory_search', 'memory_read', 'bili_status', 'bili_search', 'bili_comments', 'bili_subtitle',
@@ -603,7 +608,8 @@ describe('worker tool restriction', () => {
     const mutating = ['bili_config', 'bili_reply', 'bili_run', 'bili_setup', 'bili_login_start', 'bili_login_poll', 'memory_remember',
       'memory_update', 'memory_dream', 'memory_find_similar', 'memory_home', 'ask_user_question', 'present']
     for (const name of readOnly) expect(WORK_TOOLS, name).toContain(name)
-    for (const name of [...mutating, 'cua_run_code']) expect(WORK_TOOLS, name).not.toContain(name)
+    for (const name of mutating) expect(WORK_TOOLS, name).not.toContain(name)
+    expect(WORK_TOOLS).toContain('cua_run_code')
     // Workers see the read-only MCP tools when the profile offers them as globals; write/config tools remain masked.
     const host = await workerHarness()
     const { tools } = host
@@ -618,9 +624,11 @@ describe('worker tool restriction', () => {
     const deny = tools.rules.flatMap(rule => [...rule.deny ?? []])
     expect(deny).toEqual(expect.arrayContaining(mutating))
     expect(deny.filter(name => WORK_TOOLS.includes(name))).toEqual([])
-    // CUA stays visible only on the Agent's own layer (host limitation) and its call is still refused by the monotonic guard.
+    // CUA stays visible on the Agent's own layer, is in WORK_TOOLS so the deny mask never hides it, and no local guard denies it.
+    // Its per-application approval belongs to the host CUA plugin (not exercised by this fake tool surface).
     expect(tools.visible()).toContain('cua_run_code')
-    expect(tools.guards.some(guard => guard({ name: 'cua_run_code', arguments: {} }) === CUA_DENIED)).toBe(true)
+    expect(deny).not.toContain('cua_run_code')
+    expect(tools.guards.some(guard => guard({ name: 'cua_run_code', arguments: {} }) === CUA_DENIED)).toBe(false)
   })
 
   it('keeps the final preset work tools and hides non-work tools when the preset registers them in two late batches', async () => {
@@ -656,14 +664,15 @@ describe('worker tool restriction', () => {
     // A non-work tool registered globally after the first mask is denied on the same tools/change signal.
     tools.addGlobal('never-maskable')
     expect(tools.visible()).not.toContain('never-maskable')
-    // Own-layer tools are exempt from restrict masks by DSH design: host CUA registers cua_run_code this way (same
-    // Agent key), so it stays visible in the model surface — a host limitation. A monotonic guard denies its call, while
-    // the worker's own orchestrator_* tools and read stay callable.
+    // Host CUA registers cua_run_code on the Agent's own layer (exempt from restrict masks), and WORK_TOOLS lists it so
+    // the deny mask never names it; host CUA's own approval gate applies, not a local guard. The worker's own
+    // orchestrator_* tools, read and cua_run_code all stay callable here.
     tools.service.register({ name: 'cua_run_code' })
-    expect(tools.rules.flatMap(rule => [...rule.deny ?? []])).toContain('cua_run_code')
+    expect(tools.rules.flatMap(rule => [...rule.deny ?? []])).not.toContain('cua_run_code')
     expect(tools.visible()).toContain('cua_run_code')
-    expect(tools.guards.some(guard => guard({ name: 'cua_run_code', arguments: {} }) === CUA_DENIED)).toBe(true)
-    for (const name of ['orchestrator_report', 'read']) expect(tools.guards.every(guard => guard({ name, arguments: {} }) === undefined)).toBe(true)
+    for (const name of ['orchestrator_report', 'read', 'cua_run_code']) {
+      expect(tools.guards.every(guard => guard({ name, arguments: {} }) === undefined), name).toBe(true)
+    }
   })
 
   it('allows per-Agent registry work tools set later without tools/change and masks non-work ones before a turn', async () => {
@@ -723,7 +732,26 @@ describe('worker tool restriction', () => {
     expect(other.guards).toEqual([])
   })
 
-  it('denies cua_run_code to a worker and its subagent while leaving other tools, and lifts the guard when released', async () => {
+  it('gives a subagent below a front Session no local CUA guard or work mask (host CUA approval decides)', async () => {
+    const host = await workerHarness()
+    const { ctx, agents } = host
+    const agentCtx = new Context()
+    const child: WorkerAgent = { id: 'front-child-1', ctx: agentCtx, status: 'idle',
+      session: { id: 'front-child-1', header: { agentPreset: 'standard', parentSession: 'front-window' }, snapshotEvents: () => [] } }
+    const scoped = scopedTools(ctx, child)
+    agentCtx.reflect.provide('tools', scoped.service)
+    agentCtx.reflect.provide('skills', { register: () => () => {} })
+    agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+    agents.set('front-child-1', child)
+    scoped.addPreset('read')
+    scoped.service.register({ name: 'cua_run_code' })
+    await host.created(child)
+    expect(scoped.visible()).toContain('cua_run_code')
+    expect(scoped.rules).toEqual([])
+    expect(scoped.guards).toEqual([])
+  })
+
+  it('keeps cua_run_code available to a worker and its subagent with no CUA guard, leaving ticket liveness as the only local guard', async () => {
     const host = await workerHarness()
     const { ctx, tools, agents } = host
     tools.addPreset('read')
@@ -731,9 +759,14 @@ describe('worker tool restriction', () => {
     await host.created()
     const cua = { name: 'cua_run_code', arguments: {} }
     expect(tools.visible()).toContain('cua_run_code')
-    expect(tools.guards.some(guard => guard(cua) === CUA_DENIED)).toBe(true)
+    expect(tools.guards.some(guard => guard(cua) === CUA_DENIED)).toBe(false)
+    expect(tools.guards.every(guard => guard(cua) === undefined)).toBe(true)
     for (const name of ['orchestrator_report', 'read']) expect(tools.guards.every(guard => guard({ name, arguments: {} }) === undefined)).toBe(true)
-    // The subagent below the worker gets the same guard through workOnly; its own tools stay allowed.
+    // Ending the ticket still refuses every worker tool, CUA included; that liveness guard is the only local guard.
+    host.ticket.ended = { outcome: 'completed' }
+    expect(tools.guards.some(guard => guard(cua) === 'Ticket ended; new work needs a new authorized ticket')).toBe(true)
+    host.ticket.ended = undefined
+    // The subagent below the worker gets the same policy through workOnly: cua_run_code is available and no local CUA guard exists.
     const agentCtx = new Context()
     const child: WorkerAgent = { id: 'child-1', ctx: agentCtx, status: 'idle',
       session: { id: 'child-1', header: { agentPreset: 'standard', parentSession: 'worker-t1' }, snapshotEvents: () => [] } }
@@ -745,12 +778,14 @@ describe('worker tool restriction', () => {
     scoped.addPreset('read')
     scoped.service.register({ name: 'cua_run_code' })
     await host.created(child)
-    expect(scoped.guards.some(guard => guard(cua) === CUA_DENIED)).toBe(true)
-    for (const name of ['read', 'orchestrator_report']) expect(scoped.guards.every(guard => guard({ name, arguments: {} }) === undefined)).toBe(true)
-    // Releasing the decorated Sessions disposes the guards: the CUA call is no longer denied.
-    host.sessions.dispose()
-    expect(tools.guards.some(guard => guard(cua) === CUA_DENIED)).toBe(false)
+    expect(scoped.visible()).toContain('cua_run_code')
     expect(scoped.guards.some(guard => guard(cua) === CUA_DENIED)).toBe(false)
+    expect(scoped.guards.every(guard => guard(cua) === undefined)).toBe(true)
+    for (const name of ['read', 'orchestrator_report']) expect(scoped.guards.every(guard => guard({ name, arguments: {} }) === undefined)).toBe(true)
+    // Releasing the decorated Sessions disposes the ticket guards; CUA never had a guard to lift.
+    host.sessions.dispose()
+    expect(tools.guards).toEqual([])
+    expect(scoped.guards).toEqual([])
   })
 })
 
@@ -797,14 +832,14 @@ const promptPieces = (): PromptPiece[] => [
   { name: 'computer-use:dsh-cua', text: 'CUA program guidance' },
 ]
 
-describe('host CUA system-prompt hiding for worker and router roles', () => {
-  it('blanks computer-use:dsh-cua for engineer and researcher workers, keeps other sections, and restores it when the plugin or Agent stops', async () => {
+describe('host CUA system-prompt guidance by role', () => {
+  it('keeps computer-use:dsh-cua for engineer and researcher workers across plugin stop and Agent disposal', async () => {
     for (const kind of ['engineer', 'research'] as const) {
       const host = await workerHarness(kind)
       await host.created()
-      const hidden = await assemblePrompt(host.agent, promptPieces())
-      expect(hidden['computer-use:dsh-cua'], kind).toBe('')
-      expect(hidden['other:section']).toBe('other guidance')
+      const kept = await assemblePrompt(host.agent, promptPieces())
+      expect(kept['computer-use:dsh-cua'], kind).toBe('CUA program guidance')
+      expect(kept['other:section']).toBe('other guidance')
       if (kind === 'engineer') host.sessions.dispose()
       else host.ctx.emit('agent/disposed', { agent: host.agent } as never)
       const restored = await assemblePrompt(host.agent, promptPieces())
@@ -813,7 +848,7 @@ describe('host CUA system-prompt hiding for worker and router roles', () => {
     }
   })
 
-  it('leaves unrelated standard Sessions and a worker subagent untouched while covering the worker itself', async () => {
+  it('keeps computer-use:dsh-cua for unrelated standard Sessions, a worker subagent and the worker itself', async () => {
     const host = await workerHarness()
     await host.created()
     const makeAgent = async (id: string, header: Record<string, unknown>) => {
@@ -831,10 +866,10 @@ describe('host CUA system-prompt hiding for worker and router roles', () => {
     expect((await assemblePrompt(other, promptPieces()))['computer-use:dsh-cua']).toBe('CUA program guidance')
     const child = await makeAgent('child-1', { agentPreset: 'standard', parentSession: 'worker-t1' })
     expect((await assemblePrompt(child, promptPieces()))['computer-use:dsh-cua']).toBe('CUA program guidance')
-    expect((await assemblePrompt(host.agent, promptPieces()))['computer-use:dsh-cua']).toBe('')
+    expect((await assemblePrompt(host.agent, promptPieces()))['computer-use:dsh-cua']).toBe('CUA program guidance')
   })
 
-  it('blanks the section for the router Agent and restores it when the plugin stops', async () => {
+  it('blanks the section for the hidden router Agent only and restores it when the plugin stops', async () => {
     const host = await routerHarness()
     host.tools.addPreset('read')
     host.tools.addPreset('read_image')

@@ -1,14 +1,15 @@
 /**
  * Conversation-window (front Session) runtime tool policy: only `FRONT_ALLOWED_TOOLS` stay visible through a per-Agent
- * deny mask computed from the tools the Agent sees, its own-layer `cua_run_code` call is refused by a monotonic guard,
- * and no other Session (standard, router, worker, researcher) is touched. Installs for an existing or a later front
- * Agent, refreshes the mask when tools appear, and replaces/releases its own installation without stacking masks.
+ * deny mask computed from the tools the Agent sees; `cua_run_code` is whitelisted with no local guard or prompt hiding
+ * (host CUA owns its per-application approval), and no other Session (standard, router, worker, researcher) is touched.
+ * Installs for an existing or a later front Agent, refreshes the mask when tools appear, and replaces/releases its own
+ * installation without stacking masks.
  */
 import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { describe, expect, it, vi } from 'vitest'
-import { FRONT_ALLOWED_TOOLS, FRONT_CUA_DENIED, installFrontPolicy } from '../src/app/front-policy.ts'
+import { FRONT_ALLOWED_TOOLS, installFrontPolicy } from '../src/app/front-policy.ts'
 import { CUA_DENIED } from '../src/app/sessions.ts'
 
 interface FakeTool { name: string }
@@ -105,7 +106,7 @@ function host() {
 
 const ALLOWED = [...FRONT_ALLOWED_TOOLS]
 /** Tools outside the whitelist, spanning the families it removes (ComfyUI, estate, audio, images, screen reading, workflows, boards, terminals, doublecheck, documents, schedule writes). */
-const EXTRA = ['cua_run_code', 'comfy_draw', 'estate_status', 'audio_analyze', 'draw_image', 'upscale_image', 'see_now', 'workflow',
+const EXTRA = ['comfy_draw', 'estate_status', 'audio_analyze', 'draw_image', 'upscale_image', 'see_now', 'workflow',
   'task_board_create', 'team_task_create', 'terminal_open', 'doublecheck_report', 'document_convert', 'schedule_create', 'schedule_edit',
   'create_skill', 'inpaint_image', 'list_available_models', 'load_workspace_dependencies', 'sidebar_open', 'check_acceleration',
   'doubao_status', 'enter_worktree', 'bili_login_start', 'anysearch_search']
@@ -129,6 +130,7 @@ function offer(tools: ToolScope, allowed: readonly string[] = ALLOWED, extra: re
 describe('front window tool whitelist', () => {
   it('denies exactly the visible tools outside FRONT_ALLOWED_TOOLS, keeping every whitelisted tool and no other', () => {
     const h = host()
+    expect(FRONT_ALLOWED_TOOLS).toContain('cua_run_code')
     const front = h.make('front')
     offer(front.tools)
     expect(front.tools.visible()).toHaveLength(ALLOWED.length + EXTRA.length)
@@ -153,7 +155,7 @@ describe('front window tool whitelist', () => {
     const worker = h.make('worker-t1', 'dsh-superagent-worker')
     const researcher = h.make('worker-t2', 'dsh-superagent-researcher')
     for (const each of [front, standard, router, worker, researcher]) offer(each.tools)
-    // A pre-existing role guard (as Sessions installs on workers/router): its own reason and scope must survive.
+    // A pre-existing role guard (synthetic; Sessions installs its CUA guard on the router only): its own reason and scope must survive.
     const workerGuard = worker.tools.service.guard(() => CUA_DENIED)
     const off = installFrontPolicy(h.ctx, 'front')
     // Late agent/created, tools/change and turn-start signals for the other roles do nothing to them.
@@ -222,7 +224,7 @@ describe('front window tool whitelist', () => {
     expect(front.tools.visible()).toContain('late_forbidden')
   })
 
-  it('replaces its mask on reinstall/overlapping reload instead of stacking, and releases mask and guard on dispose', async () => {
+  it('replaces its mask on reinstall/overlapping reload instead of stacking, and releases its mask on dispose', async () => {
     const h = host()
     const front = h.make('front')
     offer(front.tools)
@@ -231,13 +233,13 @@ describe('front window tool whitelist', () => {
     // Overlapping reload: a second installation starts before the first plugin copy has stopped.
     const off2 = installFrontPolicy(h.ctx, 'front')
     expect(front.tools.rules).toHaveLength(1)
-    expect(front.tools.guards).toHaveLength(1)
+    expect(front.tools.guards).toEqual([])
     expect([...front.tools.rules[0]!.deny!].sort()).toEqual([...EXTRA].sort())
     expect(new Set(front.tools.visible())).toEqual(new Set(ALLOWED))
-    // The old copy stopping later must not lift the new copy's mask or guard.
+    // The old copy stopping later must not lift the new copy's mask.
     off1()
     expect(front.tools.rules).toHaveLength(1)
-    expect(front.tools.guards).toHaveLength(1)
+    expect(front.tools.guards).toEqual([])
     expect(new Set(front.tools.visible())).toEqual(new Set(ALLOWED))
     // Plugin stop releases everything; a second call is harmless.
     off2()
@@ -250,34 +252,35 @@ describe('front window tool whitelist', () => {
     await h.created(front.agent)
     await h.created(front.agent)
     expect(front.tools.rules).toHaveLength(1)
-    expect(front.tools.guards).toHaveLength(1)
+    expect(front.tools.guards).toEqual([])
     expect([...front.tools.rules[0]!.deny!].sort()).toEqual([...EXTRA].sort())
     off3()
     expect(front.tools.rules).toEqual([])
     expect(front.tools.guards).toEqual([])
   })
 
-  it('denies front cua_run_code with its own reason while other tools pass, and clears the guard on dispose', () => {
+  it('whitelists cua_run_code for the front Agent: visible on its own or inherited layer, never masked, and no local guard', () => {
     const h = host()
     const front = h.make('front')
     offer(front.tools, ALLOWED.filter(name => name !== 'present'))
-    // Host CUA registers on the Agent's own layer: the deny mask cannot hide it, which is why the guard exists.
+    // Host CUA registers on the Agent's own layer; also offer an inherited registration to prove the whitelist covers both.
     front.tools.registerOwn('cua_run_code')
+    front.tools.addGlobal('cua_run_code')
     const off = installFrontPolicy(h.ctx, 'front')
     expect(front.tools.visible()).toContain('cua_run_code')
     expect(front.tools.rules).toHaveLength(1)
-    expect([...front.tools.rules[0]!.deny!]).toContain('cua_run_code')
+    expect([...front.tools.rules[0]!.deny!]).not.toContain('cua_run_code')
     const cua = { name: 'cua_run_code', arguments: {} }
-    expect(front.tools.guards).toHaveLength(1)
-    expect(front.tools.guards[0]!(cua)).toBe(FRONT_CUA_DENIED)
-    expect(FRONT_CUA_DENIED).not.toBe(CUA_DENIED)
-    // Only cua_run_code is refused: whitelisted tools and any other name pass the front guard.
+    // No local guard stands in for host CUA's own per-application approval; every tool, cua_run_code included, passes here.
+    expect(front.tools.guards).toEqual([])
     for (const name of ['read', 'plugin_manager', 'pwsh', 'present', 'some_other_tool']) {
       expect(front.tools.guards.every(guard => guard({ name, arguments: {} }) === undefined), name).toBe(true)
     }
+    expect(front.tools.guards.every(guard => guard(cua) === undefined)).toBe(true)
     off()
     expect(front.tools.guards).toEqual([])
     expect(front.tools.rules).toEqual([])
+    expect(front.tools.visible()).toContain('cua_run_code')
   })
 
   it('never names the reserved run_code PTC transport in its deny mask', () => {
@@ -329,8 +332,8 @@ async function promptHost() {
   return { ctx, make, sections, created, disposed }
 }
 
-describe('conversation-window CUA prompt hiding', () => {
-  it('hides computer-use:dsh-cua for the existing front Agent only, keeps other sections, and restores it when released', async () => {
+describe('conversation-window CUA prompt section', () => {
+  it('keeps computer-use:dsh-cua for the existing front Agent and other roles across install and dispose', async () => {
     const h = await promptHost()
     const front = h.make('front')
     const others = [h.make('session-standard'), h.make('session-ptc', 'ptc'), h.make('worker-t1', 'dsh-superagent-worker'),
@@ -338,7 +341,7 @@ describe('conversation-window CUA prompt hiding', () => {
     expect((await h.sections(front.agent))['computer-use:dsh-cua']).toBe('CUA program guidance for front')
     const off = installFrontPolicy(h.ctx, 'front')
     const frontSections = await h.sections(front.agent)
-    expect(frontSections['computer-use:dsh-cua']).toBe('')
+    expect(frontSections['computer-use:dsh-cua']).toBe('CUA program guidance for front')
     expect(frontSections['other:section']).toBe('other guidance for front')
     expect(frontSections['harness:identity']).toBe('You are an AI agent powered by DeepSeek Harness.')
     for (const other of others) {
@@ -350,7 +353,7 @@ describe('conversation-window CUA prompt hiding', () => {
     expect((await h.sections(front.agent))['computer-use:dsh-cua']).toBe('CUA program guidance for front')
   })
 
-  it('covers a front Agent created after startup and a CUA section registered after the hook, leaving another late standard Session alone', async () => {
+  it('keeps a late CUA section for a front Agent created after startup and leaves another late standard Session alone', async () => {
     const h = await promptHost()
     const off = installFrontPolicy(h.ctx, 'front')
     const other = h.make('session-late')
@@ -361,19 +364,19 @@ describe('conversation-window CUA prompt hiding', () => {
     // Host CUA registers its section after the policy attached its assembly hook (a preset or program resync).
     const cua = createScope(front.agent.ctx, front.agent)
     cua.ctx.systemPrompt.section({ name: 'computer-use:dsh-cua', order: 15000, text: 'late CUA program guidance' })
-    expect((await h.sections(front.agent))['computer-use:dsh-cua']).toBe('')
+    expect((await h.sections(front.agent))['computer-use:dsh-cua']).toBe('late CUA program guidance')
     expect((await h.sections(front.agent))['other:section']).toBe('other guidance for front')
     off()
     expect((await h.sections(front.agent))['computer-use:dsh-cua']).toBe('late CUA program guidance')
   })
 
-  it('replaces its prompt hook on reinstall, releases it when the Agent is disposed, and never lets an older copy lift the newer one', async () => {
+  it('never hides the CUA section on overlapping installs, dispose of an older copy, or Agent disposal', async () => {
     const h = await promptHost()
     const front = h.make('front')
     const off1 = installFrontPolicy(h.ctx, 'front')
     const off2 = installFrontPolicy(h.ctx, 'front')
     off1()
-    expect((await h.sections(front.agent))['computer-use:dsh-cua']).toBe('')
+    expect((await h.sections(front.agent))['computer-use:dsh-cua']).toBe('CUA program guidance for front')
     await h.disposed(front.agent)
     expect((await h.sections(front.agent))['computer-use:dsh-cua']).toBe('CUA program guidance for front')
     off2()

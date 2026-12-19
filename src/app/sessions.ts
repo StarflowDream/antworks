@@ -64,22 +64,23 @@ declare module '@deepseek-ai/cordis' {
 }
 /**
  * The DSH tools an Executor Session works with: files, search, the shell and its jobs, the web, skills, its todo list,
- * subagents, and read-only memory and Bilibili lookups. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
+ * subagents, host CUA's `cua_run_code` (whose per-application approval belongs to the host CUA plugin), and read-only
+ * memory and Bilibili lookups. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
  * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
  * messages other Sessions, or edits documents.
  */
 export const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
-  'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent',
+  'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent', 'cua_run_code',
   'memory_project', 'memory_search', 'memory_read',
   'bili_status', 'bili_search', 'bili_comments', 'bili_subtitle', 'bili_frames', 'bili_cover', 'bili_whoami']
 /** The read-only DSH tools a router keeps: its preset mounts `dsh-tool-fs` with `write: false` and `edit: false`. */
 export const ROUTER_TOOLS = ['read', 'read_image']
 /**
  * Host CUA registers `cua_run_code` in each Agent's own tool layer, which `tools.restrict` never masks. A monotonic guard is
- * the only way to deny the call; the router, workers and worker subagents share it, while other own-layer tools stay allowed.
+ * the only way to deny the call; only the hidden router gets it (workers and their subagents keep host CUA's own approval gate).
  */
 export const CUA_TOOL = 'cua_run_code'
-export const CUA_DENIED = 'CUA is not available to superagent workers or the router'
+export const CUA_DENIED = 'CUA is not available in the hidden router session'
 const forbidCua = (execution?: { name?: string }): string | undefined => execution?.name === CUA_TOOL ? CUA_DENIED : undefined
 /** Host CUA's system-prompt section name; dsh-cua registers its raw or program guidance under it on the Agent's own scope. */
 export const CUA_PROMPT_SECTION = 'computer-use:dsh-cua'
@@ -412,8 +413,8 @@ export class Sessions {
       const composed = host.prompts.compose(version.config, orchestrator ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
       return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
     }, ...(orchestrator ? { complete: true } : {}) }))
-    // Host CUA's program guidance is not usable by these roles (its call is guard-denied); hide its own section per Agent.
-    binding.disposers.push(hideCuaPrompt(agent))
+    // Only the hidden router withholds host CUA's program guidance (its call is guard-denied there). Workers keep it.
+    if (orchestrator) binding.disposers.push(hideCuaPrompt(agent))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
     const skillScope = agent.ctx.inject(['skills'], scope => {
       binding.scope = scope
@@ -468,9 +469,9 @@ export class Sessions {
       const current = store.tickets.get(ticketId)
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
     })
-    // Host CUA's cua_run_code is registered on the worker's own layer (as are its orchestrator_* tools), so only a monotonic
-    // guard denies its call; `restrict`'s deny mask leaves it visible for that reason. Only cua_run_code is checked here.
-    const disposers: (() => void)[] = [guard, agent.ctx.tools.guard(forbidCua)]
+    // Host CUA's cua_run_code stays callable for workers and their subagents: host CUA owns its approval gate. Only an ended
+    // ticket is refused here; `WORK_TOOLS` includes cua_run_code so the deny mask never hides it.
+    const disposers: (() => void)[] = [guard]
     // The installed peer typings predate `getAll`; hosts with the per-Agent tool model expose it at runtime.
     const tools = agent.ctx.tools as unknown as {
       getAll?: (scope?: unknown) => readonly { name: string }[]

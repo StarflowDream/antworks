@@ -2,8 +2,8 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { dependencyMet, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson, workerKindOf } from './model.ts'
-import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
-  Trigger, TriggerDisposition } from './model.ts'
+import type { Assignment, ChannelRef, Evaluation, FlowFactKind, Follow, Mandate, PolicyEffect, QuestionRecord, ThreadRef, Ticket, TicketEndBy,
+  TicketInput, TicketOutcome, Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -19,6 +19,32 @@ export const automatic = (input: TicketInput | undefined): boolean => input?.kin
 const readBefore = (input: Extract<TicketInput, { kind: 'trigger' }>, until: string): boolean => input.readAt === undefined
   ? (input.deliveredAt && input.deliveredAt > input.at ? input.deliveredAt : input.at) <= until : !!input.readAt && input.readAt < until
 const STATUS_REQUEST = 'Report the current ticket status with orchestrator_report. This is a status-only request: do not resume implementation or perform external actions.'
+
+/** Why the domain refused to accept an answer for a Question. */
+export type AnswerErrorCode = 'unknownTicket' | 'ticketEnded' | 'questionNotFound' | 'questionNotOpen' | 'versionMismatch' | 'emptyAnswer'
+/** A refused answer command, with the Question as it currently stands when one was found. */
+export class AnswerError extends Error {
+  constructor(readonly code: AnswerErrorCode, message: string, readonly current?: QuestionRecord) {
+    super(message)
+    this.name = 'AnswerError'
+  }
+}
+/** The domain input of an answer command (TaskService checks paused before calling it). */
+export interface AnswerRequest {
+  ticketId: string
+  questionId: string
+  /** The Question version/revision the caller saw; must match the live Question. */
+  version: number
+  text: string
+  /** Optional command id used for the answer/input ids and the accepted fact payload. */
+  commandId?: string
+}
+/** The accepted answer: the updated ticket, the Question now answered_pending_delivery, and the queued answer Input. */
+export interface AnswerResult {
+  ticket: Ticket
+  question: QuestionRecord
+  input: Extract<TicketInput, { kind: 'answer' }>
+}
 
 /**
  * Manages each ticket's lifecycle: creates the ticket for an accept decision with its Mandate, Subscriptions, and first
@@ -63,6 +89,10 @@ export class Tickets extends EnginePart {
     ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
     const assignment = this.newAssignment(ticket)
     this.repo.tickets.save(ticket)
+    this.appendFact({
+      event_id: `ticket:${id}:accepted`, kind: 'task.accepted', occurred_at: at, ticket_id: id, state: 'accepted', title: ticket.title,
+      wake: 'quiet', priority: 'normal', coalesce_key: `ticket:${id}:status`, payload: { decision_id: decisionId, trigger_id: ticket.origin.triggerId },
+    })
     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
     if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
     // A ticket waiting on open prerequisites stays queued; Tickets.end releases it as its prerequisites finish.
@@ -187,11 +217,71 @@ export class Tickets extends EnginePart {
     this.endAssignment(ticket, latest, 'retried')
     this.requeueUntaken(ticket, latest)
     const assignment = this.newAssignment(ticket)
-    ticket.updatedAt = this.now()
+    const at = this.now()
+    ticket.updatedAt = at
+    const live = this.liveQuestion(ticketId)
+    if (live) {
+      this.dropPendingAnswers(ticket, live.question_id)
+      this.closeQuestion(live, 'superseded', at, 'retry', 'retried')
+    }
+    if (ticket.attention) {
+      this.replies.withdrawAttention(ticket.attention.id)
+      delete ticket.attention
+    }
     this.repo.tickets.save(ticket)
+    this.appendFact({
+      event_id: `ticket:${ticketId}:resumed:${assignment.id}`, kind: 'task.resumed', occurred_at: at, ticket_id: ticketId,
+      assignment_id: assignment.id, state: 'pending', title: ticket.title, wake: 'quiet', priority: 'normal',
+      coalesce_key: `ticket:${ticketId}:status`, payload: { assignment_id: assignment.id, reason: 'retry' },
+    })
     this.options.executor.stop(ticket, latest, 'retried')
     this.options.executor.start(ticket, assignment)
     return ticket
+  }
+  /**
+   * Accepts a person's answer to the ticket's single live Question in this transaction: validates the ticket is live and
+   * the Question is open at `version`, saves it as `answered_pending_delivery`, clears the ticket's `attention`
+   * projection, queues the answer Input (which asks the Executor to deliver it), and appends `answer.accepted` (quiet).
+   * It writes no mailbox, outbox message, Eval or decision; TaskService checks whether processing is paused. Without a
+   * QuestionRepository it falls back to the legacy `ticket.attention` with version 1 and writes no Question/fact state.
+   * Idempotency by `commandId` and concurrent callers are left to the caller's transaction/command ledger.
+   * @throws AnswerError for an unknown or ended ticket, a missing/not-open Question, a version mismatch, or empty text.
+   */
+  answerQuestion(request: AnswerRequest): AnswerResult {
+    const ticket = this.repo.tickets.get(request.ticketId)
+    if (!ticket) throw new AnswerError('unknownTicket', `Unknown ticket ${request.ticketId}`)
+    if (!liveTicket(ticket)) throw new AnswerError('ticketEnded', `Ticket ${ticket.id} has ended`)
+    if (typeof request.text !== 'string' || request.text.trim() === '') throw new AnswerError('emptyAnswer', 'An answer needs non-empty text')
+    const questions = this.options.questions
+    let question: QuestionRecord
+    if (questions) {
+      const found = questions.get(request.questionId)
+      if (!found || found.ticket_id !== ticket.id) throw new AnswerError('questionNotFound', `Question ${request.questionId} was not found for ticket ${ticket.id}`)
+      if (found.status !== 'open') throw new AnswerError('questionNotOpen', `Question ${request.questionId} is ${found.status}, not open`, found)
+      if (found.version !== request.version) throw new AnswerError('versionMismatch', `Question ${request.questionId} version ${found.version} does not match ${request.version}`, found)
+      question = found
+    } else {
+      const attention = ticket.attention
+      if (!attention || attention.id !== request.questionId) throw new AnswerError('questionNotFound', `Question ${request.questionId} was not found for ticket ${ticket.id}`)
+      if (request.version !== 1) throw new AnswerError('versionMismatch', `Question ${request.questionId} version 1 does not match ${request.version}`)
+      question = { question_id: attention.id, ticket_id: ticket.id, text: attention.question, version: 1, status: 'open', asked_at: this.now() }
+    }
+    const at = this.now()
+    const answerId = request.commandId ?? key('answer', ticket.id, question.question_id, at)
+    const input: Extract<TicketInput, { kind: 'answer' }> = { id: key('input', ticket.id, 'answer', answerId), kind: 'answer',
+      questionId: question.question_id, answerId, ...request.commandId ? { commandId: request.commandId } : {}, text: request.text, at }
+    const answered: QuestionRecord = { ...question, status: 'answered_pending_delivery', answered_at: at, answer_input_id: input.id }
+    if (questions) questions.save(answered)
+    this.appendFact({
+      event_id: `answer:${input.id}:accepted`, kind: 'answer.accepted', occurred_at: at, ticket_id: ticket.id, question_id: question.question_id,
+      ...runningAssignment(ticket) ? { assignment_id: runningAssignment(ticket)!.id } : {}, state: 'answered_pending_delivery', wake: 'quiet',
+      priority: 'normal', coalesce_key: `ticket:${ticket.id}:attention`,
+      payload: { question_version: question.version, answer_input_id: input.id, ...input.answerId ? { answer_id: input.answerId } : {},
+        ...request.commandId ? { command_id: request.commandId } : {} },
+    })
+    delete ticket.attention
+    this.addInput(ticket, input)
+    return { ticket: this.require(ticket.id), question: answered, input }
   }
   /**
    * Drops a ticket's Subscription to a Thread its worker found unrelated, and hands back, with `reason`, the person's messages there that the ticket decides.
@@ -347,8 +437,15 @@ export class Tickets extends EnginePart {
    * in the Session out, so its delivery is the only one. An earlier end let go of what earlier Assignments left.
    */
   private requeueUntaken(ticket: Ticket, replaced: Assignment): void {
-    const untaken = ticket.inputs.filter(input => input.kind === 'trigger' && input.readAt === null && input.deliveredTo === replaced.id
-      && !ticket.undelivered.includes(input.id))
+    const questions = this.options.questions
+    const untaken = ticket.inputs.filter(input => {
+      if (input.kind !== 'trigger' && input.kind !== 'answer') return false
+      if (input.readAt !== null || input.deliveredTo !== replaced.id || ticket.undelivered.includes(input.id)) return false
+      if (input.kind === 'trigger') return true
+      // An answer still waiting for a live Question after the host interrupted the Assignment goes to the new one.
+      const question = questions?.get(input.questionId)
+      return !questions || question?.status === 'delivered_to_worker' || question?.status === 'answered_pending_delivery'
+    })
     ticket.undelivered.unshift(...untaken.map(input => input.id))
   }
   /**
@@ -361,6 +458,7 @@ export class Tickets extends EnginePart {
   end(ticketId: string, by: TicketEndBy, outcome: TicketOutcome, at = this.now(), reason?: string): void {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) return
+    const live = this.liveQuestion(ticketId)
     const stopping = ticket.assignments.filter(assignment => assignment.state !== 'ended')
     const why = reason && reason !== outcome ? { reason } : {}
     const until = readUntil(ticket)
@@ -373,10 +471,35 @@ export class Tickets extends EnginePart {
     // The Assignments the end stops end with it; the ticket's end says why.
     for (const assignment of stopping) { assignment.state = 'ended'; assignment.endedAt = at }
     this.repo.tickets.save(ticket)
+    if (live) this.closeQuestion(live, outcome === 'stopped' ? 'cancelled' : 'expired', at, 'ticket_end', 'ended', { outcome })
+    this.appendTerminalFact(ticket, outcome, at, by, reason)
     this.letGo(ticketId, waiting, left)
     this.emit('ticket.ended', { ticketId, by, outcome, ...why })
     for (const assignment of stopping) this.options.executor.stop(ticket, assignment, reason ?? outcome)
     this.releaseDependents(ticketId, outcome)
+  }
+  /**
+   * Writes the single terminal fact for a ticket's end: `task.completed`, `task.merged`, `task.stopped`, `task.dropped`,
+   * or `task.cancelled` for a `closed` PR (there is no task.closed kind; `outcome` always carries the TicketOutcome).
+   * The first end uses `ticket:<id>:ended`; a ticket resumed and ended again gets a dated suffix. One must-wake fact.
+   */
+  private appendTerminalFact(ticket: Ticket, outcome: TicketOutcome, at: string, by: TicketEndBy, reason?: string): void {
+    const flow = this.options.flow
+    if (!flow) return
+    const kinds: Record<TicketOutcome, FlowFactKind> = { completed: 'task.completed', merged: 'task.merged', closed: 'task.cancelled',
+      dropped: 'task.dropped', stopped: 'task.stopped' }
+    const base = `ticket:${ticket.id}:ended`
+    let eventId = base
+    if (flow.get(eventId) !== undefined) {
+      const dated = `${base}:${at}`
+      eventId = dated
+      for (let suffix = 2; flow.get(eventId) !== undefined; suffix++) eventId = `${dated}:${suffix}`
+    }
+    this.appendFact({
+      event_id: eventId, kind: kinds[outcome], occurred_at: at, ticket_id: ticket.id, state: outcome, outcome, title: ticket.title,
+      wake: 'must', priority: 'normal', coalesce_key: `ticket:${ticket.id}:status`,
+      payload: { by, outcome, ...reason ? { reason } : {} },
+    })
   }
   /**
    * A ticket ended with `outcome`: open tickets waiting on it are released. On success (`completed` or `merged`) the

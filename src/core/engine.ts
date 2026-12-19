@@ -8,13 +8,15 @@ import { Assignments, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
-import { Tickets } from './tickets.ts'
+import { Tickets, type AnswerRequest, type AnswerResult } from './tickets.ts'
 
 export type { EngineOptions } from './part.ts'
 export type { WorkerReport } from './assignments.ts'
 export type { Outcome } from './evals.ts'
 export type { ReceiveResult } from './intake.ts'
 export type { Reply, ReplyRequest } from './replies.ts'
+export { AnswerError } from './tickets.ts'
+export type { AnswerErrorCode, AnswerRequest, AnswerResult } from './tickets.ts'
 
 /**
  * Single transactional entry point for mutating Triggers, Threads, Decisions, Tickets, and Assignments.
@@ -164,6 +166,15 @@ export class Engine {
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
   retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
+  /**
+   * Accept a person's answer to the ticket's live Question: validates the live ticket and open Question at `version`,
+   * moves it to `answered_pending_delivery`, clears `ticket.attention`, queues the answer Input for delivery, and writes
+   * `answer.accepted` (quiet) in the same transaction. Writes no mailbox, outbox, Eval or decision. Whether processing is
+   * paused is the caller's check (TaskService refuses paused answers before calling this).
+   * @throws AnswerError with a code (`unknownTicket`, `ticketEnded`, `questionNotFound`, `questionNotOpen`,
+   * `versionMismatch`, `emptyAnswer`) and the current Question when one exists.
+   */
+  answerQuestion(request: AnswerRequest): AnswerResult { return this.repo.atomic(() => this.tickets.answerQuestion(request)) }
 
   // The Executor
 
@@ -262,7 +273,7 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadCl
 /** What the main Session asks of the Engine. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
 /** What people ask of the Engine, through the panel or the main Session. */
-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'answerQuestion' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
