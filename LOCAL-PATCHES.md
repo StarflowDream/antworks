@@ -204,3 +204,20 @@
 ---
 
 *覆盖核对（HEAD `24a0627` 已提交的 92 个路径）：§1 官方核心 36 个（32 src M + `cordis.patch.yml` + 3 个 prompts M）；§2 本地业务 12 个（8 个 src A：`front-policy.ts`、`front-controls.ts`、`master-session.ts`、`local.ts`、`bili-api.ts`、`bili-comments.ts`、`bili-dm.ts`、`watchdog.ts`；4 个 ops A）；§3.1 构建配置 3 个（3 M）；§3.2 文档 5 个（4 docs M + `ANTWORKS.md` A）；§3.3 测试 36 个（27 M + 9 A）。合计 M = 32 + 1 + 3 + 4 + 27 + 3 = 70，A = 8 + 4 + 1 + 9 = 22，共 92，无遗漏。工作树后来出现的 P1 flow 改动不在这个 92 计数里，另见 §4。*
+
+## 7. P4a（2026-12-19，基于 f05e17e；未 build/deploy/提交）
+
+| 改动 | 归属/判定 | 说明与升级策略 |
+| --- | --- | --- |
+| `src/local/roles/matrix.ts`（A） | L 本地角色单一来源 | `ROLE_MATRIX`、`FRONT_ALLOWED_TOOLS`（个人白名单+`cua_run_code`+8 `superagent_*`）、`WORK_TOOLS`、`ROUTER_TOOLS`、CUA 政策（front/engineer/research/子代理=宿主按应用审批；隐藏 orchestrator 不提供+guard）、技能批准/拒绝集合 |
+| `src/local/roles/skills.ts`（A） | L 本地技能 allowlist | `SkillPolicy`/`verifyLocalSkillsRoot`/`pluginRootFromModule`/`installSkillAllowlist`：固定 manifest 版本+44 文件/126,179 字节+逐文件/整树 sha256；失败 worker 0 技能+`skills` health error+`skill` 工具被 workOnly 屏蔽；在 worker scope 包装 `ctx.skills.snapshot/list/get`，research 0 技能，非 worker 不受影响 |
+| `local-skills/dsh-doc/**`（44 文件）+ `local-skills.manifest.json` | L 本地随包官方技能 | 来源桌面端 `0.3.0-rc.4` `resources/app.asar` 的 `dsh/node_modules/@deepseek-ai/dsh-agent-preset/skills/dsh-doc`；44 文件 126,179 字节；treeSha256 `e6dff3a4f4b3eeb1b6a660bc9e29db5c3a99854eb63fb77b72334c745ff8ede9`，asar sha256 `027428d8f64dee22170ab782af96322358345a7fec0e1b81430fc730b3bf9e02`；升级时从新版宿主包重新提取并用 `--write-skills-manifest` 重钉 |
+| `cordis.patch.yml`（M） | 官方核心 bundle patch | engineer `skill-filesystem` 加 `includeDefaultRoots:false` + `customSkillDirs`（`baseUrl` 解析本副本 `local-skills`，多副本各自解析）；`tool-skill.excludedSkills` 原 14 项加 `dsh-upgrade-plugin`（仅二道黑名单）；engineer/research `tool-todo.config` 显式 `reminder:{enabled:false}` 修 rc.4 `todo_write` 注册回滚（真机 header 复验待下次部署） |
+| `src/app/sessions.ts`（M，官方核心） | 官方核心 patch（保留） | 移除重复的 `WORK_TOOLS`/`ROUTER_TOOLS`/CUA 常量定义，改 import/re-export 自 `src/local/roles/matrix.ts`；`SessionsHost.skillPolicy?`、`workerRoleOf` 角色分类、`workOnly` 在 manifest 失败时屏蔽 engineer `skill`；CUA 仅 hidden router 仍 `forbidCua`/`hideCuaPrompt`（角色差异，不是全禁） |
+| `src/app/front-policy.ts`（M，官方核心） | 官方核心 patch（保留） | `FRONT_ALLOWED_TOOLS` 定义移至 matrix，本文件 import/re-export；前台 CUA 本就已白名单+无本地 guard/隐藏（P3 已恢复），P4a 不改行为只固化来源 |
+| `src/app/runtime.ts`（M，官方核心） | 官方核心 patch（保留） | 启动时按 `pluginRootFromModule(import.meta.url)` 建 `SkillPolicy`，claim `skills` health（ready/error），失败日志告警；注册 `installSkillAllowlist` 到共享 skills 服务并把 policy 传入 Sessions |
+| `scripts/deploy-local.mjs` + `.test.mjs`（M） | L 部署脚手架 | `MANAGED_TOP_FILES` 加 `local-skills.manifest.json`；`collectManifest` 在任何写盘/备份前调用 `verifyLocalSkills`（缺/多/改/版本/未批准目录 fail-closed）；新增 `buildSkillsManifest` 与 `--write-skills-manifest` 生成入口；node:test 新增篡改矩阵自测 |
+| `tests/local/p4a-roles-skills.spec.ts`（A） | T 本地测试 | manifest 固定值与整树哈希、多副本 root 解析、registry allowlist（engineer/research/子代理/front）、缺失/修改/多出/未批准目录/manifest 伪造、matrix+CUA 政策、preset 解析（skill-fs、excludedSkills、todo reminder）、Sessions 接线（失败屏蔽 skill、todo/read 保留、research 0 技能、子代理角色） |
+| `tests/bundle-patch.spec.ts`（M） | T 官方测试 | `excludedSkills` 期望加 `dsh-upgrade-plugin`；注释改为“二道黑名单，非 allowlist” |
+| `package.json`（M） | 打包清单 | `files` 加 `local-skills` 与 `local-skills.manifest.json` |
+| `docs/006`、`docs/005`、`docs/007`、`SETUP.md`（M） | 文档 | P4a 角色/技能/CUA 口径、部署校验、health、Modules/Tests 表登记；修正 006 中前台 CUA 旧 guard 表述；标注真机 S7/S8 待验 |

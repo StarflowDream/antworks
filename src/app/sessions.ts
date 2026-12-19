@@ -19,6 +19,10 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+import { CUA_DENIED, CUA_PROMPT_SECTION, CUA_TOOL, CUA_TOOL as CUA_TOOL_NAME, ROUTER_TOOLS, WORK_TOOLS, cuaOffered } from '../local/roles/matrix.ts'
+import type { SkillPolicy, WorkerSkillRole } from '../local/roles/skills.ts'
+
+export { CUA_DENIED, CUA_PROMPT_SECTION, CUA_TOOL, ROUTER_TOOLS, WORK_TOOLS }
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -41,6 +45,8 @@ export interface SessionsHost {
   bindWorkerEnvironment(agent: Agent): boolean
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
+  /** Verified worker skill allowlist; absent in narrow unit fixtures that do not exercise skills. */
+  readonly skillPolicy?: SkillPolicy
 }
 
 /**
@@ -66,21 +72,12 @@ declare module '@deepseek-ai/cordis' {
  * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
  * messages other Sessions, or edits documents.
  */
-export const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
-  'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent', 'cua_run_code',
-  'memory_project', 'memory_search', 'memory_read',
-  'bili_status', 'bili_search', 'bili_comments', 'bili_subtitle', 'bili_frames', 'bili_cover', 'bili_whoami']
-/** The read-only DSH tools a router keeps: its preset mounts `dsh-tool-fs` with `write: false` and `edit: false`. */
-export const ROUTER_TOOLS = ['read', 'read_image']
 /**
- * Host CUA registers `cua_run_code` in each Agent's own tool layer, which `tools.restrict` never masks. A monotonic guard is
- * the only way to deny the call; only the hidden router gets it (workers and their subagents keep host CUA's own approval gate).
+ * The role/tool matrix lives in `src/local/roles/matrix.ts`. Host CUA registers `cua_run_code` in each Agent's own
+ * tool layer, which `tools.restrict` never masks; only the hidden router (cuaOffered false) gets the monotonic guard.
+ * Workers and their subagents keep host CUA's own per-application approval gate.
  */
-export const CUA_TOOL = 'cua_run_code'
-export const CUA_DENIED = 'CUA is not available in the hidden router session'
-const forbidCua = (execution?: { name?: string }): string | undefined => execution?.name === CUA_TOOL ? CUA_DENIED : undefined
-/** Host CUA's system-prompt section name; dsh-cua registers its raw or program guidance under it on the Agent's own scope. */
-export const CUA_PROMPT_SECTION = 'computer-use:dsh-cua'
+const forbidCua = (execution?: { name?: string }): string | undefined => execution?.name === CUA_TOOL_NAME && !cuaOffered('orchestrator') ? CUA_DENIED : undefined
 /**
  * Withholds host CUA's system-prompt guidance from one Agent without changing the host plugin or any sibling Agent.
  * The supported per-scope `system-prompt/assemble` waterfall runs on every assembly, whatever order host CUA registers
@@ -382,6 +379,18 @@ export class Sessions {
     const ticketId = ticketOfSession(agent.id)
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
+  /**
+   * The worker skill role of an Agent in a worker tree (worker root or one of its subagents), else undefined.
+   * Research workers (and any subagent below them) always get zero skills; engineer workers and their subagents are
+   * restricted to the verified approved allowlist by `installSkillAllowlist`.
+   */
+  workerRoleOf(agent: Agent): WorkerSkillRole | undefined {
+    const ticketId = this.workerTicketOf(agent)
+    if (ticketId === undefined) return undefined
+    const kind = this.host.store.tickets.get(ticketId)?.workerKind === 'research' ? 'research' : 'engineer'
+    if (ticketOfSession(agent.id) === ticketId) return kind
+    return kind === 'research' ? 'research' : 'worker-subagent'
+  }
   private async decorate(agent: Agent): Promise<void> {
     if (this.bindings.has(agent)) return
     const host = this.host
@@ -470,6 +479,14 @@ export class Sessions {
     let current: { allow?: string[]; deny?: string[] } = {}
     let restore: (() => void) | undefined
     let syncing = false
+    // A failed skill manifest/hash verification disables the engineer skill tool as well as its catalogue: workOnly masks
+    // `skill` even though it is a nominal work tool, while host CUA and every other work tool stay untouched.
+    const skillBlocked = (): boolean => {
+      const policy = this.host.skillPolicy
+      const role = this.workerRoleOf(agent)
+      return policy !== undefined && !policy.available() && role !== undefined && role !== 'research'
+    }
+    const isAllowed = (name: string): boolean => WORK_TOOLS.includes(name) && !(name === 'skill' && skillBlocked())
     const apply = (filter: { allow?: string[]; deny?: string[] }): void => {
       const previous = restore
       previous?.()
@@ -492,11 +509,11 @@ export class Sessions {
           let visible: readonly { name: string }[]
           try { visible = tools.getAll(agent) } catch { return }
           const denied = current.deny ?? []
-          const added = visible.map(tool => tool.name).filter(name => !WORK_TOOLS.includes(name) && !denied.includes(name))
+          const added = visible.map(tool => tool.name).filter(name => !isAllowed(name) && !denied.includes(name))
           if (added.length > 0) apply({ deny: [...denied, ...added] })
         } else {
           // Older host without `getAll`: keep only the work tools the Agent can see; the Agent scope resolves inherited ones.
-          const allow = WORK_TOOLS.filter(name => tools.get(name, agent) !== undefined)
+          const allow = WORK_TOOLS.filter(name => (name !== 'skill' || !skillBlocked()) && tools.get(name, agent) !== undefined)
           const known = current.allow ?? []
           if (allow.length > 0 && allow.some(name => !known.includes(name))) apply({ allow })
         }

@@ -7,23 +7,15 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { FRONT_ALLOWED_TOOLS } from '../local/roles/matrix.ts'
 /**
  * The tools the conversation window keeps: files and commands, subagents and interaction, goals and the plan, memory,
  * research and history, the Bilibili watch, the narrow Superagent controls, and self-checks and schedules. Everything else the profile offers
  * (ComfyUI, estate, audio, image generation/upscaling, screen reading, workflows, task boards, terminals, doublecheck,
  * documents, and schedule creation/editing) is denied for this Session only.
+ * The list lives in `src/local/roles/matrix.ts` as the single role/tool/permission source; re-exported here for callers.
  */
-export const FRONT_ALLOWED_TOOLS: readonly string[] = [
-  'read', 'read_image', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'job_list', 'job_output', 'job_kill',
-  'cua_run_code',
-  'subagent', 'subagent_fork', 'list_agents', 'list_subagent_models', 'send_message', 'wait_agent', 'ask_user_question', 'present',
-  'get_goal', 'update_goal', 'create_goal', 'timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply', 'context_compact',
-  'superagent_submit', 'superagent_status', 'superagent_inbox', 'superagent_stop', 'superagent_stop_all', 'superagent_pause', 'superagent_answer', 'superagent_retry',
-  'memory_project', 'memory_search', 'memory_read', 'memory_remember', 'memory_update', 'memory_archive', 'memory_feedback',
-  'web_search', 'web_fetch', 'github_search', 'github_get', 'history_list', 'history_read', 'history_search',
-  'bili_status', 'bili_config', 'bili_search', 'bili_comments', 'bili_subtitle', 'bili_frames', 'bili_cover', 'bili_whoami',
-  'plugin_manager', 'cordis_inspect', 'skill', 'schedule_list', 'schedule_view',
-]
+export { FRONT_ALLOWED_TOOLS }
 
 const ALLOWED = new Set(FRONT_ALLOWED_TOOLS)
 /** The reserved PTC program entry is not a restrictable tool: naming it in a mask throws, and it is never a target. */

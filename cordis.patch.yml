@@ -89,12 +89,21 @@
               maxWaitTimeoutMs: 5000
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
+            # Only this deployed copy's local-skills root may be discovered: default project/user/bundled roots are closed.
+            # The path is resolved from the bundle's own baseUrl, so the profile copy and the plugins-src copy each read
+            # their own local-skills directory instead of a hard-coded install path. Content is verified by the pinned
+            # local-skills.manifest.json (44 files / 126,179 bytes / tree hash) in src/local/roles/skills.ts.
+            config:
+              includeDefaultRoots: false
+              customSkillDirs:
+                - !!js "(() => { const u = process.getBuiltinModule('node:url'); const p = process.getBuiltinModule('node:path'); const base = typeof baseUrl === 'string' && baseUrl.startsWith('file:') ? u.fileURLToPath(baseUrl) : baseUrl; return p.resolve(base, 'local-skills') })()"
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
-            # Host plugins, runtime skills and user/upstream providers publish their skills to every agent, so the
-            # worker's catalog is trimmed by exact name to the engineering skills useful for a ticket. A skill a future
-            # provider adds stays visible until it is listed here. `dsh-doc` is not available: its directory comes from
-            # dsh-agent-preset, which this bundle cannot resolve from its installed package path.
+            # This excludedSkills list is only an explicit second guard / cleanup, NOT the allowlist: host plugins, runtime
+            # skills and user/upstream providers publish globally and a future unlisted skill would pass a denylist. The
+            # real allowlist is enforced in src/local/roles/skills.ts over the skills registry snapshot/list/get (only
+            # dsh-doc for engineer workers; research gets zero), and dsh-upgrade-plugin is never granted to any worker.
+            # `dsh-doc` is intentionally absent from this list; its full tree ships in local-skills/dsh-doc.
             config:
               excludedSkills:
                 - archify
@@ -111,6 +120,7 @@
                 - office
                 - official-plugins
                 - personalized-pages
+                - dsh-upgrade-plugin
           - id: compaction
             name: cordis:group
             group: true
@@ -148,6 +158,10 @@
             name: '@deepseek-ai/dsh-tool-todo'
             config:
               allowParallelInProgress: true
+              # rc.4's preset mount reads config.reminder.enabled without schema normalisation; an omitted reminder
+              # throws after registration and rolls todo_write back. Spell the default out so worker headers get todo_write.
+              reminder:
+                enabled: false
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
@@ -242,6 +256,9 @@
             name: '@deepseek-ai/dsh-tool-todo'
             config:
               allowParallelInProgress: true
+              # Same explicit rc.4 reminder default as the engineer preset: keeps todo_write registered in worker headers.
+              reminder:
+                enabled: false
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:

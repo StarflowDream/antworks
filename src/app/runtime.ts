@@ -43,6 +43,7 @@ import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
 import { FrontBridge, type FrontBridgeAdapter, type FrontTarget } from './front-bridge.ts'
+import { SkillPolicy, installSkillAllowlist, pluginRootFromModule, type SkillsRegistryLike } from '../local/roles/skills.ts'
 import { installFrontPolicy } from './front-policy.ts'
 import { installFrontControls } from './front-controls.ts'
 import { TaskService } from './task-service.ts'
@@ -128,6 +129,8 @@ export class Runtime extends Service implements SourceHost {
   readonly ready: Promise<void>
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
+  /** Pinned local-skills allowlist for worker scopes (dsh-doc only); a failed manifest/hash check fails closed. */
+  private readonly skillPolicy: SkillPolicy
   /** 后台调度窗口（orchestrator）id，旧称 main Session / masterId。它不是主人的对话窗口。 */
   readonly orchestratorSessionId: string
   /** @deprecated 兼容别名，等同 orchestratorSessionId（调度窗口，不是对话窗口）；新代码请用 orchestratorSessionId。 */
@@ -186,6 +189,11 @@ export class Runtime extends Service implements SourceHost {
       store.set(KV.runtime.masterId, orchestratorSessionId)
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
+      // Verify this deployed copy's local-skills tree against the pinned manifest before any worker can see skills.
+      this.skillPolicy = new SkillPolicy(pluginRootFromModule(import.meta.url))
+      const skillHealth = this.skillPolicy.health()
+      board.claim('skills', { state: skillHealth.state, detail: skillHealth.detail, at: now() })
+      if (skillHealth.state === 'error') ctx.logger.warn('dsh-superagent worker skills disabled: %s', skillHealth.detail)
       const effects = this.effects = new Effects(store, board)
       const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
         // Sync source member lists once startup completes when a source plugin loads dynamically.
@@ -204,6 +212,7 @@ export class Runtime extends Service implements SourceHost {
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), orchestratorSessionId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
+        skillPolicy: this.skillPolicy,
         workerEnvironment: () => setup.workerEnvironment, bindWorkerEnvironment: agent => setup.bindWorkerEnvironment(agent),
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       this.bridge = new FrontBridge({
@@ -302,6 +311,14 @@ export class Runtime extends Service implements SourceHost {
     // The human-facing conversation window keeps its locked preset (e.g. standard); narrow its tool surface at
     // runtime, both for a front Agent that already exists (plugin reload) and for one created/restored later.
     this.disposers.push(installFrontPolicy(this.ctx, this.frontSessionId))
+    // Worker skill allowlist: wraps the shared skills registry view for engineer/research scopes only.
+    try {
+      const skills = (this.ctx as unknown as { get?: (name: string) => unknown }).get?.('skills')
+      this.disposers.push(installSkillAllowlist(skills as SkillsRegistryLike | undefined, this.skillPolicy,
+        agent => agent === undefined ? undefined : this.sessions.workerRoleOf(agent as Agent)))
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not install the worker skill allowlist: %s', String(error))
+    }
     // Narrow Superagent controls for the conversation window only, all thin adapters over the single TaskService.
     this.disposers.push(installFrontControls(this.ctx, this.frontSessionId,
       { taskService: this.taskService }))

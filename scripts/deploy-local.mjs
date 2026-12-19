@@ -24,7 +24,11 @@ export const TARGETS = [
   { key: 'plugins-src', rel: 'plugins-src/dsh-superagent-0.1.0-20261216' },
   { key: 'profile', rel: 'profiles/desktop/node_modules/dsh-superagent' },
 ]
-export const MANAGED_TOP_FILES = ['cordis.patch.yml', 'package.json']
+export const MANAGED_TOP_FILES = ['cordis.patch.yml', 'package.json', 'local-skills.manifest.json']
+const REQUIRED_TOP_FILES = ['cordis.patch.yml', 'package.json']
+export const SKILLS_MANIFEST = 'local-skills.manifest.json'
+export const APPROVED_SKILLS = ['dsh-doc']
+export const EXPECTED_HOST_VERSION = '0.3.0-rc.4'
 export const MANAGED_DIRS = ['lib', 'prompts', 'local-skills']
 const REQUIRED_DIRS = ['lib', 'prompts']
 export const SHARED_BACKUP_DIR = 'D:/Documents/deepseek-harness/default-workspace/_backup'
@@ -42,6 +46,130 @@ function lstatOrNull(target) {
 function sha256File(file) {
   return createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 }
+function sha256Buf(buf) { return createHash('sha256').update(buf).digest('hex') }
+/** Canonical skill tree hash: sha256 over sorted lines `${sha256}  ${size}  ${posixPath}\n`. */
+export function skillTreeHash(files) {
+  return sha256Buf(Object.keys(files).sort().map(rel => `${files[rel].sha256}  ${files[rel].size}  ${rel}\n`).join(''))
+}
+function listSkillFiles(dir, label) {
+  const out = []
+  const walk = (abs, rel) => {
+    for (const ent of fs.readdirSync(abs, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
+      const childAbs = path.join(abs, ent.name), childRel = rel ? `${rel}/${ent.name}` : ent.name
+      if (ent.isSymbolicLink()) throw new Error(`${label}: symlink not allowed: ${childRel}`)
+      if (ent.isDirectory()) walk(childAbs, childRel)
+      else if (ent.isFile()) out.push(childRel)
+      else throw new Error(`${label}: special file not allowed: ${childRel}`)
+    }
+  }
+  walk(dir, '')
+  return out.sort()
+}
+
+/** Build the pinned manifest from `<repo>/local-skills`; used by `--write-skills-manifest` for upgrades. */
+export function buildSkillsManifest(repo) {
+  const root = path.resolve(repo)
+  const skillsDir = path.join(root, 'local-skills')
+  const stat = lstatOrNull(skillsDir)
+  if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`repo 缺少 local-skills/ 目录：${skillsDir}`)
+  const dirs = fs.readdirSync(skillsDir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort()
+  if (JSON.stringify(dirs) !== JSON.stringify(APPROVED_SKILLS)) throw new Error(`local-skills 仅允许批准技能 ${APPROVED_SKILLS.join(',')}，实际目录：${dirs.join(',')}`)
+  for (const ent of fs.readdirSync(skillsDir, { withFileTypes: true })) {
+    if (ent.isDirectory() && APPROVED_SKILLS.includes(ent.name)) continue
+    throw new Error(`local-skills 根含未批准条目：${ent.name}`)
+  }
+  const previous = (() => { try { return JSON.parse(fs.readFileSync(path.join(root, SKILLS_MANIFEST), 'utf8')) } catch { return undefined } })()
+  const skills = {}
+  for (const name of APPROVED_SKILLS) {
+    const dir = path.join(skillsDir, name)
+    const files = {}
+    let totalBytes = 0
+    for (const rel of listSkillFiles(dir, `skill ${name}`)) {
+      const buf = fs.readFileSync(path.join(dir, ...rel.split('/')))
+      files[rel] = { size: buf.length, sha256: sha256Buf(buf) }
+      totalBytes += buf.length
+    }
+    skills[name] = {
+      version: EXPECTED_HOST_VERSION,
+      source: `DeepSeek Harness desktop ${EXPECTED_HOST_VERSION} app.asar:dsh/node_modules/@deepseek-ai/dsh-agent-preset/skills/${name}`,
+      fileCount: Object.keys(files).length, totalBytes, treeSha256: skillTreeHash(files), files,
+    }
+  }
+  const source = previous?.source ?? {
+    host: 'DeepSeek Harness desktop', hostVersion: EXPECTED_HOST_VERSION, package: '@deepseek-ai/dsh-agent-preset',
+    packageVersion: EXPECTED_HOST_VERSION, pathInAsar: 'dsh/node_modules/@deepseek-ai/dsh-agent-preset/skills/dsh-doc',
+    asarSha256: 'unknown', extractedAt: new Date().toISOString(),
+  }
+  if (source.hostVersion !== undefined && source.hostVersion !== EXPECTED_HOST_VERSION) throw new Error(`既有 manifest hostVersion 不是 ${EXPECTED_HOST_VERSION}`)
+  return {
+    schema: 1, allowlist: [...APPROVED_SKILLS], source,
+    treeHashAlgorithm: 'sha256(concat over sorted paths of sha256 + two spaces + size + two spaces + path + newline)',
+    skills,
+  }
+}
+
+/** Strictly verify `<repo>/local-skills` against the committed `<repo>/local-skills.manifest.json`; throws on any mismatch. */
+export function verifyLocalSkills(repo) {
+  const root = path.resolve(repo)
+  const skillsDir = path.join(root, 'local-skills')
+  const manifestPath = path.join(root, SKILLS_MANIFEST)
+  let manifest
+  try { manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) } catch (error) { throw new Error(`local-skills manifest 不可读：${MANIFEST_TOP_LABEL}（${error instanceof Error ? error.message : String(error)}）`) }
+  const errors = []
+  if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error('local-skills manifest 必须是对象')
+  if (manifest.schema !== 1) errors.push(`schema 必须是 1，实际 ${JSON.stringify(manifest.schema)}`)
+  const allowlist = Array.isArray(manifest.allowlist) ? manifest.allowlist : []
+  if (JSON.stringify(allowlist) !== JSON.stringify(APPROVED_SKILLS)) errors.push(`allowlist 必须精确等于 ${JSON.stringify(APPROVED_SKILLS)}，实际 ${JSON.stringify(manifest.allowlist)}`)
+  for (const name of allowlist) if (typeof name !== 'string' || !APPROVED_SKILLS.includes(name)) errors.push(`manifest 含未批准技能：${JSON.stringify(name)}`)
+  if (manifest.source?.packageVersion !== EXPECTED_HOST_VERSION) errors.push(`source.packageVersion 必须是 ${EXPECTED_HOST_VERSION}，实际 ${JSON.stringify(manifest.source?.packageVersion)}`)
+  if (manifest.source?.hostVersion !== undefined && manifest.source.hostVersion !== EXPECTED_HOST_VERSION) errors.push(`source.hostVersion 必须是 ${EXPECTED_HOST_VERSION}`)
+  const entries = manifest.skills
+  if (entries === null || typeof entries !== 'object' || Array.isArray(entries)) errors.push('skills 必须是对象')
+  else {
+    for (const name of Object.keys(entries)) if (!APPROVED_SKILLS.includes(name)) errors.push(`manifest 含未批准技能：${name}`)
+  }
+  const rootEntries = fs.readdirSync(skillsDir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  for (const ent of rootEntries) {
+    if (ent.isSymbolicLink() || !ent.isDirectory()) { errors.push(`local-skills 根含未批准条目：${ent.name}`); continue }
+    if (!APPROVED_SKILLS.includes(ent.name)) errors.push(`local-skills 含未批准技能目录：${ent.name}`)
+  }
+  for (const name of APPROVED_SKILLS) {
+    const entry = entries?.[name]
+    if (!entry || typeof entry !== 'object') { errors.push(`manifest 缺少批准技能：${name}`); continue }
+    if (entry.version !== EXPECTED_HOST_VERSION) errors.push(`skill ${name} version 必须是 ${EXPECTED_HOST_VERSION}，实际 ${JSON.stringify(entry.version)}`)
+    const dir = path.join(skillsDir, name)
+    let stat
+    try { stat = fs.lstatSync(dir) } catch { errors.push(`skill ${name} 缺少目录：${dir}`); continue }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) { errors.push(`skill ${name} 目录不是普通目录`); continue }
+    let actualFiles
+    try { actualFiles = listSkillFiles(dir, `skill ${name}`) } catch (error) { errors.push(String(error instanceof Error ? error.message : error)); continue }
+    const declared = entry.files && typeof entry.files === 'object' && !Array.isArray(entry.files) ? entry.files : {}
+    const declaredNames = Object.keys(declared).sort()
+    for (const rel of declaredNames) if (rel.startsWith('/') || rel.split('/').some(p => p === '..' || p === '.' || p === '')) errors.push(`skill ${name} manifest 路径非法：${rel}`)
+    for (const rel of declaredNames) if (!actualFiles.includes(rel)) errors.push(`skill ${name} 缺文件：${rel}`)
+    for (const rel of actualFiles) if (!declaredNames.includes(rel)) errors.push(`skill ${name} 多出未批准文件：${rel}`)
+    const computed = {}, declaredComputed = {}
+    for (const rel of actualFiles) {
+      const buf = fs.readFileSync(path.join(dir, ...rel.split('/')))
+      const actual = { size: buf.length, sha256: sha256Buf(buf) }
+      computed[rel] = actual
+      const expected = declared[rel]
+      if (!expected) continue
+      declaredComputed[rel] = { size: expected.size, sha256: expected.sha256 }
+      if (expected.size !== actual.size) errors.push(`skill ${name} size 不符 ${rel}：期望 ${expected.size}，实际 ${actual.size}`)
+      if (expected.sha256 !== actual.sha256) errors.push(`skill ${name} sha256 不符 ${rel}：期望 ${expected.sha256}，实际 ${actual.sha256}`)
+    }
+    const declaredTree = skillTreeHash(declaredComputed), actualTree = skillTreeHash(computed)
+    if (entry.treeSha256 !== declaredTree) errors.push(`skill ${name} manifest treeSha256 不符：期望 ${entry.treeSha256}，计算 ${declaredTree}`)
+    if (entry.treeSha256 !== actualTree) errors.push(`skill ${name} 实际 treeSha256 不符：期望 ${entry.treeSha256}，计算 ${actualTree}`)
+    if (entry.fileCount !== declaredNames.length || entry.fileCount !== actualFiles.length) errors.push(`skill ${name} fileCount 不符：manifest ${entry.fileCount}，声明 ${declaredNames.length}，实际 ${actualFiles.length}`)
+    const totalBytes = actualFiles.reduce((sum, rel) => sum + computed[rel].size, 0)
+    if (entry.totalBytes !== totalBytes) errors.push(`skill ${name} totalBytes 不符：期望 ${entry.totalBytes}，实际 ${totalBytes}`)
+  }
+  if (errors.length > 0) throw new Error(`local-skills manifest/整树校验失败（fail-closed，未写任何目标）：\n${errors.map(e => `  - ${e}`).join('\n')}`)
+  return { ok: true, skills: APPROVED_SKILLS.slice(), files: APPROVED_SKILLS.length }
+}
+const MANIFEST_TOP_LABEL = SKILLS_MANIFEST
 function toOsPath(rel) {
   return rel.split('/')
 }
@@ -77,6 +205,7 @@ export function parseArgs(argv, env = process.env) {
     repo: DEFAULT_REPO,
     home: (typeof env.DSH_HOME === 'string' && env.DSH_HOME.trim()) || path.join(os.homedir(), '.dsh'),
     backupDir: undefined,
+    writeSkillsManifest: false,
     help: false,
   }
   const takeValue = (flag, index) => {
@@ -95,6 +224,7 @@ export function parseArgs(argv, env = process.env) {
     if (token === '--deploy') args.deploy = true
     else if (token === '--dry-run') args.dryRun = true
     else if (token === '--no-build') args.build = false
+    else if (token === '--write-skills-manifest') args.writeSkillsManifest = true
     else if (token === '--help' || token === '-h') args.help = true
     else if (token === '--repo' || token.startsWith('--repo=')) {
       const { value, next } = takeValue('--repo', i); args.repo = value; i = next
@@ -126,7 +256,7 @@ export function collectManifest(repo) {
     if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`repo 中受管路径不是普通文件：${rel}`)
     files.push({ path: rel, size: stat.size, sha256: sha256File(abs) })
   }
-  for (const rel of MANAGED_TOP_FILES) {
+  for (const rel of REQUIRED_TOP_FILES) {
     if (!lstatOrNull(path.join(root, rel))) throw new Error(`repo 缺少部署必需文件：${rel}`)
     addFile(rel)
   }
@@ -142,12 +272,18 @@ export function collectManifest(repo) {
   }
   let localSkills = 'absent'
   const skillsDir = path.join(root, 'local-skills')
+  const manifestFile = path.join(root, SKILLS_MANIFEST)
   const skillsStat = lstatOrNull(skillsDir)
   if (skillsStat) {
     if (skillsStat.isSymbolicLink() || !skillsStat.isDirectory()) throw new Error('repo/local-skills 不是目录，无法按白名单同步')
+    if (!lstatOrNull(manifestFile)) throw new Error(`repo/local-skills 存在但缺少 ${SKILLS_MANIFEST}（fail-closed；可用 --write-skills-manifest 生成）`)
+    verifyLocalSkills(root)
+    addFile(SKILLS_MANIFEST)
     const walked = walkDirectory(skillsDir, 'local-skills')
     for (const rel of walked) addFile(rel)
     localSkills = walked.length > 0 ? 'present' : 'empty'
+  } else if (lstatOrNull(manifestFile)) {
+    throw new Error(`repo 存在 ${SKILLS_MANIFEST} 但缺少 local-skills/ 目录`)
   }
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   return { files, localSkills }
@@ -351,12 +487,14 @@ function printHotReloadHint(log, { targets, indexSha, backupRoot, backupDir }) {
 function printHelp(emit) {
   for (const line of [
     '用法：node scripts/deploy-local.mjs [--dry-run | --deploy] [--no-build] [--repo <dir>] [--home <dsh-home>] [--backup-dir <dir>]',
+    '      node scripts/deploy-local.mjs --write-skills-manifest [--repo <dir>]   # 从 local-skills/ 重新生成固定的 local-skills.manifest.json（升级维护用）',
     '',
     '默认（不写模式参数）是 --dry-run：只计算并打印计划，不构建、不备份、不写任何文件。',
     '--deploy：先运行 npm run build（除非 --no-build），再备份、同步并逐文件校验 sha256。',
     '--home 默认 $DSH_HOME，否则当前用户 ~/.dsh。',
     `--backup-dir 默认 ${SHARED_BACKUP_DIR}（存在时），否则 <repo>/_backup。`,
-    '同步白名单：lib/**、prompts/**、cordis.patch.yml、package.json、local-skills/**（若存在）。',
+    '同步白名单：lib/**、prompts/**、cordis.patch.yml、package.json、local-skills.manifest.json、local-skills/**（若存在）。',
+    'local-skills 必须在部署前通过 local-skills.manifest.json 的版本+44 文件/126,179 字节整树哈希校验；缺/多/改任一文件即 fail-closed。',
     '目标：<home>/plugins-src/dsh-superagent-0.1.0-20261216 与 <home>/profiles/desktop/node_modules/dsh-superagent。',
     '从不删除目标中的 stale/extra 文件（只报告）；不部署白名单外文件；不调用 plugin_manager、不重启宿主。',
   ]) emit(line)
@@ -378,9 +516,15 @@ export function main(argv = process.argv.slice(2), deps = {}) {
 
   try {
     const repo = path.resolve(args.repo)
+    if (!lstatOrNull(repo)?.isDirectory()) throw new Error(`--repo 不是已存在的目录：${repo}`)
+    if (args.writeSkillsManifest) {
+      const manifest = buildSkillsManifest(repo)
+      fs.writeFileSync(path.join(repo, SKILLS_MANIFEST), JSON.stringify(manifest, null, 2) + '\n')
+      log(`[deploy-local] 已重新生成 ${SKILLS_MANIFEST}：${Object.entries(manifest.skills).map(([name, s]) => `${name} ${s.fileCount} 文件/${s.totalBytes} 字节 tree=${s.treeSha256}`).join('；')}`)
+      return 0
+    }
     const home = path.resolve(args.home)
     const backupDir = resolveBackupDir(repo, args.backupDir)
-    if (!lstatOrNull(repo)?.isDirectory()) throw new Error(`--repo 不是已存在的目录：${repo}`)
     if (!lstatOrNull(home)?.isDirectory()) throw new Error(`--home 不是已存在的目录：${home}`)
     const targets = TARGETS.map(target => ({ key: target.key, root: path.join(home, ...toOsPath(target.rel)) }))
     for (const target of targets) {
@@ -396,7 +540,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     log(`[deploy-local] repo: ${repo}`)
     log(`[deploy-local] home: ${home}`)
     log(`[deploy-local] backupDir: ${backupDir}${args.deploy ? '' : '（仅 --deploy 使用）'}`)
-    log('[deploy-local] manifest: lib/**、prompts/**、cordis.patch.yml、package.json、local-skills/**（若存在）')
+    log(`[deploy-local] manifest: lib/**、prompts/**、cordis.patch.yml、package.json、${SKILLS_MANIFEST}、local-skills/**（若存在）`)
 
     if (args.deploy && args.build) {
       log(`[deploy-local] 构建：npm run build（cwd=${repo}）`)

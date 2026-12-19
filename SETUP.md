@@ -77,3 +77,7 @@ Send one message, under 300 words: what will be installed, the accounts and CLIs
 - How to try it: from an account on the allowed list, comment `@<agent login> <request>` on an issue in the repository. A Ticket appears on the overview within about a minute.
 - Three rules for the operator, from the Responsibility section of `docs/000-philosophy.md`: start narrow, tune for less noise, own what the agent says.
 - Where to read more: the numbered documents in `docs/`, in order.
+
+## P4a packaging check (worker skills)
+
+The bundle ships `local-skills/dsh-doc/` (copied byte-for-byte from desktop `0.3.0-rc.4`; 44 files, 126,179 bytes) and `local-skills.manifest.json`. Before any deploy, `node scripts/deploy-local.mjs` (dry-run default) verifies that manifest and the whole tree (version, per-file size/sha256, tree hash, exact approved set `dsh-doc` only); any missing, extra or modified file fails closed before writing. `--write-skills-manifest` regenerates the pinned manifest from a trusted tree during a future upgrade. Research workers get zero skills and never mount the skill plugins. Real new-worker header/catalog and host CUA approval-card checks remain S7/S8 real-machine gates after the next deploy; see `docs/006-deployment.md`.

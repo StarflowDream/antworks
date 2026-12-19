@@ -21,6 +21,29 @@ function write(file, text) {
 }
 function read(file) { return fs.readFileSync(file, 'utf8') }
 function sha(file) { return createHash('sha256').update(fs.readFileSync(file)).digest('hex') }
+/** Write a valid pinned manifest for the fixture's local-skills/dsh-doc tree (the default 0.3.0-rc.4 aggregation). */
+function writeSkillsManifest(repo, mutate) {
+  const dir = path.join(repo, 'local-skills', 'dsh-doc')
+  const files = {}
+  let totalBytes = 0
+  const walk = (abs, rel) => {
+    for (const ent of fs.readdirSync(abs, { withFileTypes: true })) {
+      const childAbs = path.join(abs, ent.name), childRel = rel ? `${rel}/${ent.name}` : ent.name
+      if (ent.isDirectory()) walk(childAbs, childRel)
+      else { const buf = fs.readFileSync(childAbs); files[childRel] = { size: buf.length, sha256: sha(childAbs) }; totalBytes += buf.length }
+    }
+  }
+  walk(dir, '')
+  const sorted = Object.keys(files).sort()
+  const treeSha256 = createHash('sha256').update(sorted.map(rel => `${files[rel].sha256}  ${files[rel].size}  ${rel}\n`).join('')).digest('hex')
+  const manifest = {
+    schema: 1, allowlist: ['dsh-doc'],
+    source: { host: 'DeepSeek Harness desktop', hostVersion: '0.3.0-rc.4', package: '@deepseek-ai/dsh-agent-preset', packageVersion: '0.3.0-rc.4', pathInAsar: 'dsh/node_modules/@deepseek-ai/dsh-agent-preset/skills/dsh-doc', asarSha256: 'unknown' },
+    skills: { 'dsh-doc': { version: '0.3.0-rc.4', fileCount: sorted.length, totalBytes, treeSha256, files } },
+  }
+  if (mutate) mutate(manifest)
+  write(path.join(repo, 'local-skills.manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
+}
 function treeHashes(root) {
   const out = {}
   const walk = dir => {
@@ -59,7 +82,11 @@ function makeFixture(t, { localSkills = false } = {}) {
   write(path.join(repo, 'lib/nested/util.js'), 'export const util = 2\n')
   write(path.join(repo, 'prompts/work.md'), 'new work\n')
   write(path.join(repo, 'prompts/team/notes.md'), 'team notes\n')
-  if (localSkills) write(path.join(repo, 'local-skills/doc/SKILL.md'), '---\nname: doc\n---\nlocal skill\n')
+  if (localSkills) {
+    write(path.join(repo, 'local-skills/dsh-doc/SKILL.md'), '---\nname: dsh-doc\n---\nlocal skill\n')
+    write(path.join(repo, 'local-skills/dsh-doc/references/guide.md'), 'guide\n')
+    writeSkillsManifest(repo)
+  }
   // Must never be synced.
   write(path.join(repo, 'docs/internal.md'), 'must not sync\n')
   write(path.join(repo, 'tests/x.spec.ts'), 'must not sync\n')
@@ -166,12 +193,31 @@ test('--deploy --no-build：local-skills 存在时整树同步到两个目标', 
   assert.equal(res.status, 0, res.stderr + res.stdout)
   assert.doesNotMatch(res.stdout, /local-skills: 不存在/)
   for (const root of [fx.root1, fx.root2]) {
-    assert.equal(read(path.join(root, 'local-skills/doc/SKILL.md')), read(path.join(fx.repo, 'local-skills/doc/SKILL.md')))
+    assert.equal(read(path.join(root, 'local-skills/dsh-doc/SKILL.md')), read(path.join(fx.repo, 'local-skills/dsh-doc/SKILL.md')))
+    assert.equal(read(path.join(root, 'local-skills.manifest.json')), read(path.join(fx.repo, 'local-skills.manifest.json')))
   }
   assert.equal(read(path.join(fx.root1, 'local-skills/old.md')), fx.old1['local-skills/old.md'], 'stale local skill is kept')
   const backup = path.join(fx.backupDir, fs.readdirSync(fx.backupDir).find(name => name.startsWith('deploy-')))
   assert.equal(read(path.join(backup, 'plugins-src/local-skills/old.md')), fx.old1['local-skills/old.md'])
-  assert.equal(fs.existsSync(path.join(backup, 'plugins-src/local-skills/doc/SKILL.md')), false, 'backup is the pre-deploy tree')
+  assert.equal(fs.existsSync(path.join(backup, 'plugins-src/local-skills/dsh-doc/SKILL.md')), false, 'backup is the pre-deploy tree')
+})
+
+test('local-skills manifest/整树校验 fail-closed：缺文件、改文件、多出文件/未批准目录或版本不符均不写目标', t => {
+  for (const tamper of [
+    fx => fs.rmSync(path.join(fx.repo, 'local-skills/dsh-doc/references/guide.md')),
+    fx => write(path.join(fx.repo, 'local-skills/dsh-doc/SKILL.md'), 'tampered\n'),
+    fx => write(path.join(fx.repo, 'local-skills/dsh-doc/references/extra.md'), 'extra\n'),
+    fx => write(path.join(fx.repo, 'local-skills/dsh-upgrade-plugin/SKILL.md'), 'never\n'),
+    fx => { const p = path.join(fx.repo, 'local-skills.manifest.json'); const m = JSON.parse(read(p)); m.skills['dsh-doc'].version = '0.3.0-rc.3'; write(p, JSON.stringify(m)); },
+  ]) {
+    const fx = makeFixture(t, { localSkills: true })
+    tamper(fx)
+    const before = treeHashes(fx.home)
+    const res = runCli(deployArgs(fx, ['--deploy', '--no-build']))
+    assert.notEqual(res.status, 0, res.stdout)
+    assert.deepEqual(treeHashes(fx.home), before, 'fail-closed must not write targets')
+    assert.deepEqual(fs.readdirSync(fx.backupDir), [], 'fail-closed must not create a backup')
+  }
 })
 
 test('--deploy 默认先运行 npm run build；dry-run 不构建', t => {

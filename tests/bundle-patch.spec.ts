@@ -40,12 +40,11 @@ it('defines the worker preset Executor Sessions run under, with a shell that mov
   expect(named('@deepseek-ai/dsh-pwsh-sandbox')).toEqual([{ timeoutMs: 5000, maxTimeoutMs: 5000 }])
   expect(named('@deepseek-ai/dsh-tool-jobs')).toEqual([{ waitTimeoutMs: 5000, maxWaitTimeoutMs: 5000 }])
   expect(named('@deepseek-ai/dsh-tool-web')).toEqual([expect.objectContaining({ fetch: false })])
-  // The worker keeps a small engineering skill catalog. Host plugins, runtime skills and user/upstream providers
-  // publish their skills globally, so the preset's tool-skill filters the role-foreign ones by exact name.
-  // A skill a future provider adds stays visible until it is added to this list.
+  // `excludedSkills` is only an explicit second guard. The real allowlist is the verified `dsh-doc`-only view
+  // enforced in src/local/roles/skills.ts (default roots closed, customSkillDirs = this deploy copy's local-skills).
   const workerExcludedSkills = ['archify', 'browser-skill', 'comfyui-admin-ops', 'comfyui-canvas-ops', 'comfyui-dev-ops',
     'comfyui-video-audio-ops', 'computer-use', 'dsh-badge', 'dsh-market-install-card', 'grill-requirements', 'inspector-trace',
-    'office', 'official-plugins', 'personalized-pages']
+    'office', 'official-plugins', 'personalized-pages', 'dsh-upgrade-plugin']
   expect(named('@deepseek-ai/dsh-tool-skill')).toEqual([{ excludedSkills: workerExcludedSkills }])
   const workerKeptSkills = ['aegis-anti-entropy-governance', 'aegis-first-principles-review', 'delivery-proof', 'delivery-review',
     'diagnose-windows-sandbox-acl', 'dsh-superagent-github', 'red-green-tdd', 'safe-plugin-install']

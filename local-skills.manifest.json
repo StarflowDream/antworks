@@ -1,0 +1,203 @@
+{
+  "schema": 1,
+  "allowlist": [
+    "dsh-doc"
+  ],
+  "source": {
+    "host": "DeepSeek Harness desktop",
+    "hostVersion": "0.3.0-rc.4",
+    "package": "@deepseek-ai/dsh-agent-preset",
+    "packageVersion": "0.3.0-rc.4",
+    "pathInAsar": "dsh/node_modules/@deepseek-ai/dsh-agent-preset/skills/dsh-doc",
+    "asarSha256": "027428d8f64dee22170ab782af96322358345a7fec0e1b81430fc730b3bf9e02",
+    "extractedAt": "2026-12-19T14:30:00Z"
+  },
+  "treeHashAlgorithm": "sha256(concat over sorted paths of sha256 + two spaces + size + two spaces + path + newline)",
+  "skills": {
+    "dsh-doc": {
+      "version": "0.3.0-rc.4",
+      "source": "DeepSeek Harness desktop 0.3.0-rc.4 app.asar:dsh/node_modules/@deepseek-ai/dsh-agent-preset/skills/dsh-doc",
+      "fileCount": 44,
+      "totalBytes": 126179,
+      "treeSha256": "e6dff3a4f4b3eeb1b6a660bc9e29db5c3a99854eb63fb77b72334c745ff8ede9",
+      "files": {
+        "SKILL.md": {
+          "size": 4872,
+          "sha256": "6cc9f716bf378748a67154cf293c018eca7b338c55cdd963dd27d0dedd27f8fa"
+        },
+        "references/artwork.md": {
+          "size": 4786,
+          "sha256": "454f0070fa80b07b396c0797efa24e7b73fc69dcf9e94c54ee03bf303775a98b"
+        },
+        "references/composition-reference.md": {
+          "size": 2548,
+          "sha256": "553008a2fb2e98d8e23bb6cc89f0ebe02836dff23dd21c15cf03c4de89886f51"
+        },
+        "references/compositions.md": {
+          "size": 5403,
+          "sha256": "6119f72957fefef92da0be4c40e0bd4a261d5dbe441f253ea6c5de63fe5b0772"
+        },
+        "references/configuration.md": {
+          "size": 1450,
+          "sha256": "eb035138cfdcf52658a200c5762acd5aee0da12930c3f71b6c0413537b15001c"
+        },
+        "references/dsh-version.md": {
+          "size": 1533,
+          "sha256": "edd85e2673b701e3df4b05bcebef188e7db3f18e4dac7933c56fe3cb1e236358"
+        },
+        "references/host-plugin.md": {
+          "size": 7082,
+          "sha256": "f50a00e9acde4e588d0278a67b4ff0a0f80a7ffbba7591ce32b0b3aaf2730063"
+        },
+        "references/locate-docs.md": {
+          "size": 7503,
+          "sha256": "570bdf1045706e87ef89fb9933f1cd7a0c96db33d07edb1ffe79b2822ff63859"
+        },
+        "references/mcp-bundle.md": {
+          "size": 1124,
+          "sha256": "4d05494c2b44edfa1f21544847e50ac4971123abc8c31fe808982f19507c2d02"
+        },
+        "references/packages.md": {
+          "size": 53671,
+          "sha256": "e7ca5d980a8dca7cccc1fafd8f3148bca3a4c1cda4b122195443df66f00f2828"
+        },
+        "references/plugin-details.md": {
+          "size": 4947,
+          "sha256": "488ccaa2622cc884e31a1f09ead32d26477b3b536b2fc8e7ee038434751c6c9d"
+        },
+        "references/plugin-development.md": {
+          "size": 5500,
+          "sha256": "3e119553dd1cb459e1e0fa337d221b31a4b971ccaa1944c2e19d70bf419d6b88"
+        },
+        "references/practices.md": {
+          "size": 7685,
+          "sha256": "9b33f52276a1c05fbc1e5ddcc7e4c908697294e9132895478c421d9adeee8851"
+        },
+        "references/tool-design.md": {
+          "size": 1788,
+          "sha256": "042410f725ad1d8e851596a8e88781359aaf5996110f80819329879e09adcf67"
+        },
+        "references/ui-plugin.md": {
+          "size": 2088,
+          "sha256": "45c3e52effc2adc2687b8873a3936d202949e0f8d31febba5623a0effd39e969"
+        },
+        "references/upgrading.md": {
+          "size": 3357,
+          "sha256": "c9160eb699186fe9f648fb07eec93558a0ea223650f7a23ca2a6f619a088aa8d"
+        },
+        "references/user-actions.md": {
+          "size": 1438,
+          "sha256": "45a3391db24ca46dc1dc473725e3afa58e6b326623edff3c3f10864b1b66ba88"
+        },
+        "references/verification.md": {
+          "size": 1932,
+          "sha256": "d1d17e9211a92a374edc143f16f56265d32f0c7998f4cb472d10456587d3d4ad"
+        },
+        "templates/decoration/client.js": {
+          "size": 686,
+          "sha256": "bb17be70ae65f05d2cb26dd18f54448d706a89a1ba4da7ee3fe46ed46ac89f69"
+        },
+        "templates/decoration/cordis.patch.yml": {
+          "size": 69,
+          "sha256": "542639675b704bbdfa7c6694011c6e57d05c403e4499baa35731902a9063e7fc"
+        },
+        "templates/decoration/docs/DETAIL.md": {
+          "size": 57,
+          "sha256": "2961eb38f5cf036fbbb69ab62660adb0908d123d77a80fe63f55e8d9a0dbee1e"
+        },
+        "templates/decoration/docs/preview.svg": {
+          "size": 809,
+          "sha256": "bbf00a44017a6b9a6fe17fddb20de5fd973e584b867d36d0262e9cd11674d2a9"
+        },
+        "templates/decoration/icon.svg": {
+          "size": 141,
+          "sha256": "f942d506c1564e21f3c6fc8efb5546a8844b90e16336555a43c8b72b1f3c977c"
+        },
+        "templates/decoration/index.js": {
+          "size": 108,
+          "sha256": "87edbe4014ee569545ade02f7aa1915f2d2135ffebad84016a247d4542d6f39a"
+        },
+        "templates/decoration/locale/de.json": {
+          "size": 171,
+          "sha256": "602da1a0439f2266c3bfb2a38f972fada41417fc2c61cffc299bb1fe045b90eb"
+        },
+        "templates/decoration/locale/en.json": {
+          "size": 160,
+          "sha256": "b7dab5cebdf96e3f14f7c03ac5ae04526d8449dd20831599942db47d9335d7aa"
+        },
+        "templates/decoration/locale/es.json": {
+          "size": 174,
+          "sha256": "47feaf91499b4f43e657ab62a37c2b5877d0bcad3e5519865b6fadbe5cb6d6d7"
+        },
+        "templates/decoration/locale/fr.json": {
+          "size": 171,
+          "sha256": "721319858c3413cc98760eb113ffb4ccdeb52430a72a53605fe0f3113f997f66"
+        },
+        "templates/decoration/locale/ja.json": {
+          "size": 172,
+          "sha256": "8ac3f9f99c69bc6d580ef26b17f069aabcbf5ad74299c76fcaa8f4e2bc9664d2"
+        },
+        "templates/decoration/locale/pt.json": {
+          "size": 172,
+          "sha256": "c0b4bb2feee1da068e7cddd6ee5c5fc5271e3c96bb08a7d15d1746b6169e429f"
+        },
+        "templates/decoration/locale/ru.json": {
+          "size": 234,
+          "sha256": "0fd059c4c605645b56fb1b93de259535447ec48dfc291e3c09aa49f7b40b249f"
+        },
+        "templates/decoration/package.json": {
+          "size": 535,
+          "sha256": "8ea130556b7cae03d48476e72db08d02b1856d0813ac68f03c5aa3660cd0433d"
+        },
+        "templates/mcp/cordis.patch.yml": {
+          "size": 217,
+          "sha256": "9a828bb02bd1aa07a6f873d823b725e85279b7ddf4bebbba40aa391ac501e9b5"
+        },
+        "templates/mcp/docs/DETAIL.md": {
+          "size": 77,
+          "sha256": "a73ac5668a60710c1cab2a30699c6af6d6705e5409e1dba03e598e424512e275"
+        },
+        "templates/mcp/docs/preview.svg": {
+          "size": 1379,
+          "sha256": "be55e2742c279dc6dea0566620b877c5ba8c7e2a4c87b8bc5f3852e3de07980a"
+        },
+        "templates/mcp/icon.svg": {
+          "size": 355,
+          "sha256": "a7ee18dd96155343ccd46cd03cde2778bc15d0960a80457eceb83b20dfe5b051"
+        },
+        "templates/mcp/locale/de.json": {
+          "size": 198,
+          "sha256": "4822ccd197a73116e7f91fd340125979830f6850a9b934a1e6f314d5026abf25"
+        },
+        "templates/mcp/locale/en.json": {
+          "size": 180,
+          "sha256": "188987bac137cb19f8a513a909b3bc45de021ebd8b21bce633aa76201947e586"
+        },
+        "templates/mcp/locale/es.json": {
+          "size": 212,
+          "sha256": "d2149718442587efff6891967e2651d46d754a5eeaf4c18e051d662e91ff5b64"
+        },
+        "templates/mcp/locale/fr.json": {
+          "size": 191,
+          "sha256": "5a741085f7eb3e0debf68ac7726f86269f0873ea4b469dfbd67efe5a0299943b"
+        },
+        "templates/mcp/locale/ja.json": {
+          "size": 226,
+          "sha256": "cf50c4f7261f1c44e643ab77dbb346646d1bc70ddd9a390e802821ff0fb62dd9"
+        },
+        "templates/mcp/locale/pt.json": {
+          "size": 199,
+          "sha256": "b106ebc47804c910abfb6914dde22a0f5b537f834e9bec974b0ec1e02f7a324c"
+        },
+        "templates/mcp/locale/ru.json": {
+          "size": 279,
+          "sha256": "1fa26bf61a1755d9dc3d3d694cfa653f096ca8052d4b620c3eff8f2042bef6fa"
+        },
+        "templates/mcp/package.json": {
+          "size": 300,
+          "sha256": "4a11c515ba354ce255e82979ff3bcca074ca394bc64652933b81381888418136"
+        }
+      }
+    }
+  }
+}

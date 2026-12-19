@@ -56,3 +56,7 @@ Search also finds Threads by references such as `#12` or a GitHub URL, and Ticke
 5. **Honest state.** A count equals the length of the list it links to, and no state contradicts another fact.
 6. **Quiet by default.** Healthy states take no extra space. Problems must be actionable; a one-off network error is not enough. Rows needing a person offer their action directly. Keep page explanations to one sentence and put further detail in the (?) tooltip. Destructive actions require confirmation.
 7. **Consistent controls.** Use DeepSeek Harness design tokens and control behavior. The same information should look the same throughout the panel. Each settings block has one save bar, visible only while changes exist, a save runs or a save fails.
+
+## Health entries and worker skills (P4a)
+
+The overview renders every non-Source, non-`sync:` health entry in `error` state; P4a adds the `skills` entry (`Runtime` claims it via `SkillPolicy.health()`). `ready` states are quiet and list the approved worker skill (`dsh-doc`, 44 files/126,179 bytes/version/tree hash); an `error` state means `local-skills.manifest.json` or the pinned tree failed verification, in which case background workers expose zero skills and the engineer `skill` tool is masked until the deployed tree is repaired. The front window's host CUA approval cards and the host CUA plugin's own prompt/settings remain official and are not replaced by this panel.

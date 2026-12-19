@@ -28,7 +28,9 @@
     "locale/*.json",
     "README.md",
     "prompts",
-    "skills"
+    "skills",
+    "local-skills",
+    "local-skills.manifest.json"
   ],
   "dsh": {
     "bundle": {
