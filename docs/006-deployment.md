@@ -326,3 +326,19 @@ Existing Sessions are not migrated. `origin` is durable `SessionHeader` metadata
 - **todo_write 真机诊断（rc.4 宿主回归）**：读取本机真实持久化 worker `worker-4bbb8e37…`（22:09）与 `worker-6e0d…`（22:07）的 `request/header`：35 个工具、8 个旧技能、**没有 `todo_write`**；本地两份部署副本的 `lib/index.js` 与 `cordis.patch.yml` 哈希均与仓库 f05e17e 相同且静态含 `tool-todo`/`allowParallelInProgress:true`。进一步读出 rc.4 `dsh-tool-todo` 的 `apply` 在 `await ctx.sessionProjections.register(...)` 之后读取 `config.reminder.enabled`；其 raw apply 探针在缺少 `reminder` 时抛 `Cannot read properties of undefined (reading 'enabled')`（此时 `todo_write` 已注册但会随插件失败回滚），显式传 `{ enabled:false }` 时注册成功。修复：engineer 与 research 两个 preset 的 `tool-todo.config` 显式写 `reminder: {enabled: false}`。**未部署，真机 header 出现 `todo_write` 待下一次部署后复验（S8 真机门）**。
 - **部署脚本**：`scripts/deploy-local.mjs` 在 `collectManifest` 阶段（任何写入/备份前）调用 `verifyLocalSkills` 严格校验 `local-skills.manifest.json`；缺失/多出/修改/版本不符直接非零退出且不写目标，manifest 随白名单同步；`--write-skills-manifest` 仅在升级维护时从 `local-skills/` 重新生成固定 manifest。`local-skills.manifest.json` 已加入 `MANAGED_TOP_FILES` 与三处 sha256 核对。
 - **真机待验（S7/S8）**：本阶段未 build/deploy/提交/重启宿主/改 profile。真实新 worker 的 header/catalog 是否只剩 `dsh-doc` 且含 `todo_write`、缺/改文件时健康与工具行为、以及 front/worker/subagent 调 CUA 时宿主按应用审批卡的可达/拒绝/允许/无 UI fail-closed，都需下次部署后按 `docs/SUPERAGENT-REFACTOR-DESIGN-20261219.md` §9 S7/S8 实测。
+
+
+## P4a S8 补记（2026-12-20，真机）
+
+- **S8 已过**：部署 `d257dbc`（技能路径 `createRequire` 修复）+ `5ca4940`（worker 本地 `todo_write`）后，真机 worker `request/header` 36 个工具，含 `skill`、`todo_write`；worker 实际调用 `skill(dsh-doc)` 返回 `# DeepSeek Harness documentation`，调用 `todo_write({todos:[…]})` 返回 `{todos,counts}`（探针票 `eb315a40…` / `dd92bdc3…` / `1eab9328…`）。
+- **必须的 profile 配置**：rc.4 的 `dsh-timeline`（入口 id `timeline-experimental`）默认 `allowTodo:false`：对它管辖的 agent `tools.restrict({deny:['todo_write']})` 并在 guard 里拒绝 `todo_write` 调用（提示用 `timeline_tree`/`timeline_tasks`，而 worker preset 没有这两个工具）。要在 profile 的 `cordis.patch.yml` 加（示例见 `examples/profile.cordis.patch.yml`）：
+
+```yaml
+- id: timeline-experimental
+  config:
+    allowTodo: true
+```
+
+  不加这一条，worker 的 header 永远不会出现 `todo_write`（无论 preset 是否提供）。该配置 volatile，改完 profile patch 热生效。本仓库的部署脚本不管 profile 自己的 `cordis.patch.yml`，手工保留这一条。
+- **宿主 `dsh-tool-todo` 仍没在 worker preset 注册**（单独 cordis 挂载可以；`allowTodo:true` 后 header 里只有 1 个 `todo_write`，返回形状 `{todos,counts}` 来自本地 `src/app/tools/todo.ts`）。所以由 Superagent 的 `executorTools(host, ticket, agent)` 给每个 worker 注册本地 `todo_write`（写 `todo/write` 事件）；宿主 preset 里的 `tool-todo` 行留着无害。
+- 前台白名单（`FRONT_ALLOWED_TOOLS`）未变，本次没有给前台发 `todo_write`。
