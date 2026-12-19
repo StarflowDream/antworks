@@ -210,7 +210,11 @@ function anySeen(state: StateLike, eventId: string, legacyKey: string): boolean 
 async function pollComments(ctx: BiliPollContext, config: BiliConfig, cred: BiliCredential, fetchImpl: typeof fetch, timeoutMs: number, now: number): Promise<Extract<BiliChannelPollResult, { channel: 'comment' }>> {
   const state = getState(ctx)
   importLegacySeen(state, 'comment')
-  const seeded = state.get(SEEDED('comment')) === undefined && state.get('bili-comments:seeded') === undefined
+  // The unified source's first successful poll ALWAYS seeds (mark seen only, never emit). A legacy
+  // `bili-comments:seeded` marker only says the old watcher seeded once — messages that arrived while it was
+  // stopped/disabled after that were never seen, and replaying them at the switch would emit old backlog
+  // (observed 2026-12-20: 4 old owner DMs from 12-18 13:58–14:06 were auto-replied after the v1.5 switch).
+  const seeded = state.get(SEEDED('comment')) === undefined
   const videos = recentBiliVideos(config.videos, resolveVideosFile(config.videosFile))
   const rows: BiliFetchedComment[] = []
   for (const video of videos) {
@@ -315,7 +319,9 @@ async function handleDmEvent(ctx: BiliPollContext, config: BiliConfig, uid: stri
 async function pollDm(ctx: BiliPollContext, config: BiliConfig, cred: BiliCredential, fetchImpl: typeof fetch, timeoutMs: number, now: number): Promise<Extract<BiliChannelPollResult, { channel: 'dm' }>> {
   const state = getState(ctx)
   importLegacySeen(state, 'dm')
-  const seeded = state.get(SEEDED('dm')) === undefined && state.get('bili-dm:seeded') === undefined
+  // Same switch guard as comments: seed unseen backlog on the unified source's first poll even when a legacy
+  // `bili-dm:seeded` marker exists (it does not cover messages the stopped old watcher never saw).
+  const seeded = state.get(SEEDED('dm')) === undefined
   const sessions = await biliGetSessions(cred, fetchImpl, timeoutMs)
   let fetched = 0
   let fresh = 0

@@ -342,8 +342,8 @@ describe('bili SourceKind mapping and poll loop', () => {
     ctx.map.set('bili-dm:seen:' + OWNER + ':k1', 1)
     const deps: BiliPollDeps = { credential: CRED, fetch: state.fetch, sleep: async () => {} }
     const r = await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 })
-    expect(r.comment).toMatchObject({ seeded: false, fresh: 0, emitted: 0 })
-    expect(r.dm).toMatchObject({ seeded: false, fresh: 0, emitted: 0 })
+    expect(r.comment).toMatchObject({ seeded: true, fresh: 0, emitted: 0 })
+    expect(r.dm).toMatchObject({ seeded: true, fresh: 0, emitted: 0 })
     expect(ctx.receive).not.toHaveBeenCalled()
     expect(ctx.state.get('bili:seen:comment:BV1NEW:1')).toBe(1)
     expect(ctx.state.get('bili:seen:dm:' + OWNER + ':k1')).toBe(1)
@@ -358,6 +358,41 @@ describe('bili SourceKind mapping and poll loop', () => {
     const r2 = await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 + 30_000 })
     expect(r2.dm).toMatchObject({ fresh: 1, emitted: 1 })
     expect(ctx.received.map(t => t.id)).toEqual([key('bili', `dm:${OWNER}:k2`)])
+  })
+
+  it('first poll of the unified source always seeds unseen backlog even when legacy seeded markers exist', async () => {
+    // Regression for the 2026-12-20 switch incident: legacy `bili-dm:seeded` existed, but the 4 old owner DMs
+    // (12-18 13:58–14:06) arrived after the old watcher had stopped and were never seen; the unified source
+    // must treat them as backlog on its first poll (mark seen, no Trigger, no notice, no auto-reply).
+    const config = CONFIG()
+    const state = net()
+    state.sessions = [{ talker_id: Number(OWNER), unread_count: 1, last_msg: { timestamp: 2000 } }]
+    state.messages[OWNER] = [
+      { msg_key: 'k-late', timestamp: 2000, sender_uid: Number(OWNER), content: JSON.stringify({ content: '道歉有什么用！' }) },
+      { msg_key: 'k-old', timestamp: 1000, sender_uid: Number(OWNER), content: JSON.stringify({ content: '更早的旧私信' }) },
+    ]
+    const ctx = fakeCtx()
+    ctx.map.set('bili-comments:seeded', 1)
+    ctx.map.set('bili-dm:seeded', 1)
+    ctx.map.set('bili-dm:seen:' + OWNER + ':k-old', 1)
+    const deps: BiliPollDeps = { credential: CRED, fetch: state.fetch, sleep: async () => {} }
+    const r = await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 })
+    expect(r.dm).toMatchObject({ seeded: true, emitted: 0, autoReplies: 0, notices: 0 })
+    expect(ctx.receive).not.toHaveBeenCalled()
+    expect(ctx.notify).not.toHaveBeenCalled()
+    expect(ctx.notifyMain).not.toHaveBeenCalled()
+    expect(ctx.state.get('bili:seen:dm:' + OWNER + ':k-late')).toBe(1)
+    expect(ctx.state.get('bili:seeded:dm')).toBe(1)
+
+    state.messages[OWNER] = [
+      { msg_key: 'k-new', timestamp: 3000, sender_uid: Number(OWNER), content: JSON.stringify({ content: '切换后新来的私信' }) },
+      ...state.messages[OWNER],
+    ]
+    state.sessions[0]!.last_msg.timestamp = 3000
+    const r2 = await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 + 30_000 })
+    expect(r2.dm).toMatchObject({ seeded: false, emitted: 1, autoReplies: 1, notices: 1 })
+    expect(ctx.received.map(t => t.id)).toEqual([key('bili', `dm:${OWNER}:k-new`)])
+    expect(ctx.messages.map(m => m.channel.address.uid)).toEqual([OWNER])
   })
 
   it('412 stops the tick, enters shared exponential cooldown, suspends all B站 requests, and resumes only after a successful read probe', async () => {
