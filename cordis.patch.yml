@@ -96,7 +96,7 @@
             config:
               includeDefaultRoots: false
               customSkillDirs:
-                - !!js "(() => { const u = process.getBuiltinModule('node:url'); const p = process.getBuiltinModule('node:path'); const base = typeof baseUrl === 'string' && baseUrl.startsWith('file:') ? u.fileURLToPath(baseUrl) : baseUrl; return p.resolve(base, 'local-skills') })()"
+                - !!js "(() => { const p = process.getBuiltinModule('node:path'); const m = process.getBuiltinModule('node:module'); const u = process.getBuiltinModule('node:url'); const base = typeof baseUrl === 'string' && baseUrl.length > 0 ? baseUrl : 'file:///'; try { const req = m.createRequire(new URL('.', base)); return p.resolve(p.dirname(req.resolve('dsh-superagent/package.json')), 'local-skills'); } catch (e) { return p.resolve(base.startsWith('file:') ? u.fileURLToPath(base) : base, 'local-skills'); } })()"
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
             # This excludedSkills list is only an explicit second guard / cleanup, NOT the allowlist: host plugins, runtime

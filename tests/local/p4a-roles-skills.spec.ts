@@ -217,10 +217,16 @@ describe('role matrix, presets and CUA policy', () => {
     // Evaluate the deploy-relative expression for two different deploy copies: each resolves to its own absolute local-skills dir.
     const source = (config.customSkillDirs[0] as { __jsExpr?: string }).__jsExpr
     expect(typeof source).toBe('string')
-    for (const deployRoot of [join(ROOT, 'fake-copy-a'), join(ROOT, 'fake-copy-b')]) {
+    for (const name of ['fake-copy-a', 'fake-copy-b']) {
+      // Simulate a deployed copy outside the repo (the repo package itself is named dsh-superagent and could self-reference).
+      const deployRoot = mkdtempSync(join(tmpdir(), `p4a-${name}-`))
+      dirs.push(deployRoot)
+      mkdirSync(join(deployRoot, 'node_modules', 'dsh-superagent'), { recursive: true })
+      writeFileSync(join(deployRoot, 'node_modules', 'dsh-superagent', 'package.json'), JSON.stringify({ name: 'dsh-superagent', version: '0.1.0' }))
+      mkdirSync(join(deployRoot, 'local-skills'), { recursive: true })
       const baseUrl = `${pathToFileURL(deployRoot).href.replace(/\/?$/, '/')}`
       const evaluated = new Function('baseUrl', `return (${source})`)(baseUrl) as string
-      expect(resolve(evaluated)).toBe(resolve(deployRoot, 'local-skills'))
+      expect(resolve(evaluated)).toBe(resolve(deployRoot, 'node_modules', 'dsh-superagent', 'local-skills'))
     }
     // tool-skill.excludedSkills is only the explicit second guard: it excludes dsh-upgrade-plugin and never dsh-doc.
     const toolSkill = named(worker.plugins, '@deepseek-ai/dsh-tool-skill')
