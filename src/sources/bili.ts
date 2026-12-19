@@ -12,7 +12,8 @@
  *   - comments go through the existing Policy/Eval/Ticket pipeline unchanged; replies leave through the unified
  *     Outbox (`BiliOutbox`), which owns quota, rate limit and the terminal/unknown/retryable classification;
  *   - DMs: owner + 阿箸Azure (+ trusted uids) emit a Trigger with route/command metadata, a durable owner inbox item and
- *     a main-window notice; other senders never emit a Trigger, get a short persona auto-reply and stay archived.
+ *     a main-window notice; dispatch accepts them as tickets whose worker replies in natural language (M3: no Source
+ *     template ack for them). Other senders never emit a Trigger, get a short persona auto-reply and stay archived.
  *     Every auto-reply is enqueued through the same Outbox (`ctx.notify`) with purpose `auto_dm_reply`.
  *
  * The old `bili-comments.ts` / `bili-dm.ts` modules remain exported for compatibility only; `cordis.patch.yml` keeps
@@ -299,8 +300,9 @@ async function handleDmEvent(ctx: BiliPollContext, config: BiliConfig, uid: stri
     result.notice = true
   }
 
-  // Auto-reply (all routes) goes through the single Bili Outbox via `ctx.notify`; deterministic id + address
-  // metadata let the Outbox collapse source auto-ack and engine acknowledgement for the same inbound.
+  // Auto-reply (only routes with autoReply, i.e. `other` since M3) goes through the single Bili Outbox via
+  // `ctx.notify`; deterministic id + address metadata let the Outbox collapse a source auto-ack and an engine
+  // acknowledgement for the same inbound should both ever be queued.
   if (policy.autoReply) {
     const text = composeBiliAutoReply(row.text, policy, command)
     const message: OutboundMessage = {
@@ -471,8 +473,8 @@ export const biliKind: SourceKind<BiliConfig> = {
   kind: SOURCE,
   title: { zh: 'B站（评论 + 私信）', en: 'Bilibili (comments + DMs)' },
   description: {
-    zh: '一个 B站来源：评论走既有 Policy/Eval 决定是否回；私信按发件人路由（主人/阿箸Azure 提醒主窗+自动回复+命令可确认执行；其他人只礼貌自动回复），所有出站经统一 B站 Outbox。',
-    en: 'One Bilibili Source: comments go through Policy/Eval; DMs route by sender (owner/Azure get main-window notices, auto-replies and confirmable commands; others only a polite auto-reply). All outbound goes through the unified Bili Outbox.',
+    zh: '一个 B站来源：评论走既有 Policy/Eval 决定是否回；私信按发件人路由（主人/阿箸Azure 提醒主窗并一律接单，由 worker 口语回复，风险命令先向主人确认一次；其他人只礼貌自动回复），所有出站经统一 B站 Outbox。',
+    en: 'One Bilibili Source: comments go through Policy/Eval; DMs route by sender (owner/Azure get main-window notices and are always accepted as tickets whose worker replies naturally, risky commands confirmed once with the owner; others only a polite auto-reply). All outbound goes through the unified Bili Outbox.',
   },
   schema: KIND_SCHEMA,
   fields: [
@@ -496,8 +498,8 @@ export const biliKind: SourceKind<BiliConfig> = {
       { key: 'id', type: 'text', label: { zh: '用户名或 UID', en: 'Username or UID' } },
       { key: 'name', type: 'text', label: { zh: '备注', en: 'Note' }, optional: true }] }],
     explicit: {
-      zh: '评论一律视为直接对账号说；私信只对主人/阿箸Azure/可信 UID 产出 Trigger。名单里的用户因此是明确请求，其余由 admission.unlistedAddressed 决定（默认忽略）；非可信私信永远不会产出 Trigger。',
-      en: 'Every comment is addressed directly to the account; only owner/Azure/trusted DM senders produce Triggers. A listed user is therefore explicit, others follow admission.unlistedAddressed (ignored by default); untrusted DMs never produce a Trigger.',
+      zh: '评论一律视为直接对账号说；私信只对主人/阿箸Azure/可信 UID 产出 Trigger。名单里的用户因此是明确请求，调度窗按 dispatch 一律接单（风险命令由 worker 先向主人确认一次）；其余由 admission.unlistedAddressed 决定（默认忽略）；非可信私信永远不会产出 Trigger。',
+      en: 'Every comment is addressed directly to the account; only owner/Azure/trusted DM senders produce Triggers. A listed user is therefore explicit and dispatch always accepts their DMs as tickets (the worker confirms risky commands once with the owner); others follow admission.unlistedAddressed (ignored by default); untrusted DMs never produce a Trigger.',
     },
     rows: () => [{ id: SOURCE, label: { zh: 'B站评论与私信（全部）', en: 'Bilibili comments and DMs (all)' }, note: { zh: '单一 bili Source 的接收范围', en: 'The single bili Source scope' }, cells: { listedUnaddressed: true, unlistedAddressed: true, unlistedUnaddressed: true } }],
   },

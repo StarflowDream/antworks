@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
+import { candidateCard } from '../src/app/links.ts'
 import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { Commands } from '../src/infra/commands.ts'
@@ -939,5 +940,27 @@ describe('the Executor\'s parts', () => {
       answers: 'tr9' })!
     expect(ready.id).toMatch(/^report:/)
     expect(JSON.parse(ready.text)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: 't1' }, trigger_id: 'tr1', state: 'ready', answer_to: 'tr9', summary: 'Done' })
+  })
+  it('tells the orchestrator to accept a trusted Bilibili DM and gives the worker its route/command facts', async () => {
+    const meta = { channel: 'dm', route: 'owner', routeLabel: '主人', commands: 'allow', commandDetected: true, commandRisky: true,
+      commandAllowed: true, requiresConfirmation: true, awaitingConfirmation: true, confirmWith: 'owner' }
+    const dm = { id: 'bili:dm:1:mk', source: 'bili', threads: [{ source: 'bili', id: 'dm:1' }], actor: { source: 'bili', id: '1' },
+      human: true, addressed: 'direct', at: '2026-12-19T19:00:00Z', text: '帮我把旧配置删掉并重启', meta } as unknown as Trigger
+    expect(triggerMessage(dm, {})).toMatchObject({ bili_dm: {
+      route: 'owner', route_label: '主人', commands: 'allow', command_detected: true, command_risky: true, command_allowed: true,
+      requires_confirmation: true, awaiting_confirmation: true, confirm_with: 'owner',
+    } })
+    // Comment triggers (and other Sources) carry no DM route/command facts.
+    expect(triggerMessage({ ...dm, meta: { channel: 'comment' } } as unknown as Trigger, {})).not.toHaveProperty('bili_dm')
+    const host = {
+      store: { settings: () => SettingsSchema.parse({}), triggers: { disposition: () => undefined }, threads: { get: () => undefined }, tickets: { get: () => undefined } },
+      links: { entries: new Map() }, commands: {}, sources: { repliesTo: () => undefined }, lifetime: new AbortController().signal,
+    } as never
+    // M3: a trusted DM candidate's next_action is accept, not the generic ignore/assess/route wording.
+    const card = await candidateCard(host, { strength: 'explicit', triggers: [dm], tickets: [] } as never) as Record<string, unknown>
+    expect(card.next_action).toContain('Trusted Bilibili DM')
+    const other = { ...dm, actor: { source: 'bili', id: '2' }, meta: { ...meta, route: 'other' } } as unknown as Trigger
+    const chat = await candidateCard(host, { strength: 'explicit', triggers: [other], tickets: [] } as never) as Record<string, unknown>
+    expect(chat.next_action).toBe('Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.')
   })
 })

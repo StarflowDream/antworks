@@ -43,7 +43,9 @@ interface Skill { name: string; description: string; content: string }
  * Lower this limit when shrinking model-facing text; raise it only intentionally.
  */
 // worker +1_500 (2026-12-20): the worker's local todo_write tool (host rc.4 dsh-tool-todo never registers in the preset).
-const BUDGET: Record<Role, number> = { orchestrator: 61_500, worker: 43_500 }
+// +1_000 orchestrator / +1_500 worker (2026-12-20, M3): B站私信 trusted-DM acceptance + natural replies (dispatch.md),
+// worker confirms risky commands once via human_action and gets the bili_dm route/command facts (work.md, executor/dsh.ts).
+const BUDGET: Record<Role, number> = { orchestrator: 62_500, worker: 45_000 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'

@@ -1,13 +1,15 @@
 /**
  * B站私信三元路由（主人 / 阿箸Azure / 其他）与命令风险元数据（v1.5，2026-12-20）。
  *
- * 主人 2026-12-19 深夜决定：
- *   - 主人（B站 uid 3461563925137842）与阿箸Azure（uid 326328736）：提醒主窗（notice）+ 自动回复；
+ * 主人 2026-12-19 深夜决定（M3，2026-12-20 落地）：
+ *   - 主人（B站 uid 3461563925137842）与阿箸Azure（uid 326328736）：提醒主窗（notice）+ 一律接单成 ticket，
+ *     由 worker 用自然口语回复（不再由 Source 先发模板 ack，避免双回复）；
  *     消息里有命令要执行；有风险的命令先向主人确认一次，确认后才执行。
  *   - 其他人（朋友/陌生人）：也礼貌简短地回（persona 口吻、不透露路径/配置），但不提醒主窗、不执行命令。
  * 本模块只做**纯分类**：把发件人与消息文本变成策略与元数据；不执行命令、不发请求。
- * 命令执行/确认流程是后续阶段（M2/M3）的事，当前只透传 `commandDetected / commandRisky /
- * commandAllowed / requiresConfirmation / awaitingConfirmation / confirmWith` 供后续执行器与主窗使用。
+ * 命令风险元数据（`commandDetected / commandRisky / commandAllowed / requiresConfirmation /
+ * awaitingConfirmation / confirmWith`）随 Trigger/inbox/notice 透传，worker 按 prompts/work.md 的
+ * 「B站私信」一节执行：风险命令动手前先经 human_action → attention → superagent_answer 向主人确认一次。
  */
 
 /** 主人 B站 uid。 */
@@ -28,7 +30,11 @@ export interface BiliDmRoutePolicy {
   label: string
   /** Send a durable notice to the main conversation window. */
   notice: boolean
-  /** Enqueue a short auto-reply through the unified Bili Outbox. */
+  /**
+   * Enqueue a short deterministic auto-reply through the unified Bili Outbox.
+   * M3: false for owner/Azure/trusted — their reply is the accepted ticket's acknowledgement and the worker's
+   * natural-language reply (a canned Source ack would be a second, template-flavoured reply to the same message).
+   */
   autoReply: boolean
   /** Whether commands in this sender's message may ever execute. */
   commands: 'allow' | 'deny'
@@ -59,14 +65,14 @@ export function classifyBiliSender(uid: string, config: BiliRouteConfig): BiliSe
   return 'other'
 }
 
-/** Routing policy for a DM sender (see the 2026-12-19 owner decision). */
+/** Routing policy for a DM sender (see the 2026-12-19 owner decision; M3 removes the trusted template ack). */
 export function routeBiliDm(uid: string, config: BiliRouteConfig): BiliDmRoutePolicy {
   const sender = classifyBiliSender(uid, config)
   if (sender === 'other') {
     return { sender, label: '其他人', notice: false, autoReply: true, commands: 'deny', confirmRisky: false, confirmWith: null }
   }
   const label = sender === 'owner' ? '主人' : sender === 'azure' ? '阿箸Azure' : '可信联系人'
-  return { sender, label, notice: true, autoReply: true, commands: 'allow', confirmRisky: true, confirmWith: 'owner' }
+  return { sender, label, notice: true, autoReply: false, commands: 'allow', confirmRisky: true, confirmWith: 'owner' }
 }
 
 /** Local, deliberately conservative risk keywords. Advisory metadata only; anything uncertain should be treated as risky by an executor. */
@@ -96,9 +102,10 @@ export function analyzeBiliCommand(text: string, route: BiliDmRoutePolicy): Bili
 }
 
 /**
- * Short, bounded persona acknowledgement for the unified Outbox. This is the deterministic auto-reply line for
- * this slice: colloquial, one or two short clauses, never mentions paths, config, tools, credentials or system
- * internals. Deeper persona conversation belongs to the agent pipeline / main window, not to this canned line.
+ * Short, bounded persona acknowledgement for the unified Outbox — the deterministic auto-reply line for `other`
+ * senders only (M3): colloquial, one or two short clauses, never mentions paths, config, tools, credentials or
+ * system internals. Owner/Azure/trusted replies come from the accepted ticket's worker instead; the trusted
+ * branches below remain as a fallback should a caller re-enable `autoReply` for them.
  */
 export function composeBiliAutoReply(text: string, route: BiliDmRoutePolicy, command: BiliCommandInfo): string {
   if (route.commands === 'allow' && command.detected && command.requiresConfirmation) {
@@ -108,7 +115,8 @@ export function composeBiliAutoReply(text: string, route: BiliDmRoutePolicy, com
   const value = String(text ?? '').trim()
   if (route.sender === 'other') {
     if (/在吗|在不在|在么|你好|嗨|hi|hello/i.test(value)) return '你好呀～'
-    return '谢谢你的消息～我看到啦。'
+    if (/谢谢|感谢/.test(value)) return '不客气～'
+    return '看到啦～'
   }
   if (/在吗|在不在|在么/.test(value)) return '在的～'
   if (/你好|嗨|hi|hello/i.test(value)) return '嗨～'

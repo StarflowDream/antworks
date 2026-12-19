@@ -116,12 +116,29 @@ const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600
 const capped = (text: string, limit: number, read: string) =>
   text.length <= limit ? { text } : { text: `${text.slice(0, limit)}…`, chars: text.length, read }
 /**
+ * The route/command facts of a Bilibili DM trigger, as the orchestrator's candidate card and the worker's input show them
+ * (M3): who sent it, whether its command may run, and whether the owner must confirm once first. Advisory metadata only —
+ * the work section tells the worker how to act on it; nothing here blocks ordinary chat. Other Sources carry no such facts.
+ */
+export function biliDmFacts(trigger: Trigger): Record<string, unknown> {
+  if (trigger.source !== 'bili' || trigger.meta.channel !== 'dm') return {}
+  const meta = trigger.meta
+  return {
+    route: meta.route, route_label: meta.routeLabel, commands: meta.commands,
+    command_detected: meta.commandDetected, command_risky: meta.commandRisky, command_allowed: meta.commandAllowed,
+    requires_confirmation: meta.requiresConfirmation, awaiting_confirmation: meta.awaitingConfirmation, confirm_with: meta.confirmWith,
+  }
+}
+/**
  * Formats a Trigger for worker delivery: author, thread, timestamp, text up to `TRIGGER_CHARS`, source message link,
- * optional routing note, and a preview of the replied-to message when the worker has not yet seen it.
+ * optional routing note, a preview of the replied-to message when the worker has not yet seen it, and a Bilibili DM's
+ * route/command facts when it carries them.
  */
 export function triggerMessage(trigger: Trigger, link: { source_url?: string; source_url_read?: string }, note?: string, repliesTo?: Trigger) {
+  const facts = biliDmFacts(trigger)
   return { trigger_id: trigger.id, from: trigger.actor.id, thread: threadKey(trigger.threads[0]!), at: trigger.at,
     ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...link, ...(note ? { routing_note: note } : {}),
+    ...Object.keys(facts).length ? { bili_dm: facts } : {},
     ...(repliesTo ? { replies_to: { trigger_id: repliesTo.id, preview: repliesTo.text.replace(/\s+/g, ' ').slice(0, 160) } } : {}) }
 }
 /** Formats a peer trigger from the ticket's acceptance batch with author, timestamp, 160-character preview, and read resource path. */

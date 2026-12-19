@@ -54,8 +54,9 @@ describe('bili routing: owner / 阿箸Azure / trusted / other', () => {
     expect(classifyBiliSender('777777', context)).toBe('other')
     expect(classifyBiliSender('777777', { ownerUid: OWNER, trustedUids: [AZURE, '777777'] })).toBe('trusted')
 
-    expect(routeBiliDm(OWNER, context)).toMatchObject({ sender: 'owner', notice: true, autoReply: true, commands: 'allow', confirmRisky: true, confirmWith: 'owner' })
-    expect(routeBiliDm(AZURE, context)).toMatchObject({ sender: 'azure', notice: true, autoReply: true, commands: 'allow', confirmRisky: true, confirmWith: 'owner' })
+    // M3: owner/Azure/trusted replies come from the accepted ticket's worker, not from a Source template ack.
+    expect(routeBiliDm(OWNER, context)).toMatchObject({ sender: 'owner', notice: true, autoReply: false, commands: 'allow', confirmRisky: true, confirmWith: 'owner' })
+    expect(routeBiliDm(AZURE, context)).toMatchObject({ sender: 'azure', notice: true, autoReply: false, commands: 'allow', confirmRisky: true, confirmWith: 'owner' })
     expect(routeBiliDm(STRANGER, context)).toMatchObject({ sender: 'other', notice: false, autoReply: true, commands: 'deny', confirmRisky: false, confirmWith: null })
   })
 
@@ -215,7 +216,7 @@ describe('bili SourceKind mapping and poll loop', () => {
       threads: [{ source: 'bili', id: `dm:${OWNER}` }],
       channel: { source: 'bili', thread: `bili:dm:${OWNER}`, address: { kind: 'dm', uid: OWNER } },
       meta: {
-        channel: 'dm', uid: OWNER, msgKey: 'mk-1', route: 'owner', notice: true, autoReply: true, commands: 'allow',
+        channel: 'dm', uid: OWNER, msgKey: 'mk-1', route: 'owner', notice: true, autoReply: false, commands: 'allow',
         commandDetected: true, commandRisky: false, commandAllowed: true, requiresConfirmation: false, awaitingConfirmation: false, confirmWith: null,
       },
     })
@@ -291,18 +292,18 @@ describe('bili SourceKind mapping and poll loop', () => {
     const r2 = await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 + 30_000 })
     expect(state.calls.some(call => call.startsWith('comments:'))).toBe(false)
     expect(r2.comment).toBeUndefined()
-    expect(r2.dm).toMatchObject({ seeded: false, fresh: 2, emitted: 1, autoReplies: 2, notices: 1 })
+    expect(r2.dm).toMatchObject({ seeded: false, fresh: 2, emitted: 1, autoReplies: 1, notices: 1 })
     expect(ctx.received.map(t => t.id)).toEqual([key('bili', `dm:${OWNER}:o-new`)])
     expect(ctx.notices.map(n => n.name)).toEqual([`bili:dm:${OWNER}:o-new`])
     expect(ctx.notices[0]!.value).toMatchObject({
-      kind: 'bili_dm', from_uid: OWNER, msg_key: 'o-new', route: 'owner', notice: true, auto_reply: true,
+      kind: 'bili_dm', from_uid: OWNER, msg_key: 'o-new', route: 'owner', notice: true, auto_reply: false,
       command: { detected: true, risky: false, allowed: true, requires_confirmation: false, awaiting_confirmation: false, confirm_with: null },
     })
+    // M3: owner/Azure replies come from the accepted ticket's worker; the Source only auto-replies to other senders.
     expect(ctx.messages.map(m => ({ uid: m.channel.address.uid, purpose: m.channel.address.purpose, kind: m.kind }))).toEqual([
-      { uid: OWNER, purpose: 'auto_dm_reply', kind: 'acknowledgement' },
       { uid: STRANGER, purpose: 'auto_dm_reply', kind: 'acknowledgement' },
     ])
-    expect(ctx.messages[0]!.channel.address).toMatchObject({ kind: 'dm', inbound_event_id: `dm:${OWNER}:o-new`, reply_kind: 'acknowledgement' })
+    expect(ctx.messages[0]!.channel.address).toMatchObject({ kind: 'dm', inbound_event_id: `dm:${STRANGER}:s-new`, reply_kind: 'acknowledgement' })
     // Stranger: archived + polite auto-reply, never noticed to the main window, never becomes a Trigger.
     expect(ctx.state.get(`bili:inbox:${STRANGER}:s-new`)).toMatchObject({ route: 'other', notice: false, autoReply: true, commands: 'deny' })
     expect(ctx.notices.some(n => String(n.value.from_uid) === STRANGER)).toBe(false)
@@ -390,9 +391,9 @@ describe('bili SourceKind mapping and poll loop', () => {
     ]
     state.sessions[0]!.last_msg.timestamp = 3000
     const r2 = await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 + 30_000 })
-    expect(r2.dm).toMatchObject({ seeded: false, emitted: 1, autoReplies: 1, notices: 1 })
+    expect(r2.dm).toMatchObject({ seeded: false, emitted: 1, autoReplies: 0, notices: 1 })
     expect(ctx.received.map(t => t.id)).toEqual([key('bili', `dm:${OWNER}:k-new`)])
-    expect(ctx.messages.map(m => m.channel.address.uid)).toEqual([OWNER])
+    expect(ctx.messages).toEqual([])
   })
 
   it('412 stops the tick, enters shared exponential cooldown, suspends all B站 requests, and resumes only after a successful read probe', async () => {
@@ -595,7 +596,10 @@ describe('Bili Outbox: one queue, idempotency, quota, cooldown, rate limit, unkn
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'bili-out-'))
-    current = T0
+    // `at()`/`drive()` restore real timers between calls, so `enqueue` outside them stamps `due` with the real
+    // Date.now(). Starting the fake clock at a fixed past time made every later row "not due yet" (tests flaked once
+    // wall time passed T0). Start at max(T0, now) + 1 min so real-clock `due` stamps are always <= the fake now.
+    current = Math.max(T0, Date.now()) + 60_000
     router = makeRouter()
     clearWbiCache()
     vi.useFakeTimers({ toFake: ['Date'], now: current })
@@ -859,18 +863,13 @@ describe('Runtime wiring: bili Source -> unified Outbox -> main-window notice', 
       const before = calls.length
       await pollBiliOnce(source, config, { ...deps, now: () => now })
       expect(calls.slice(before)).toContain('sessions')
-      // Runtime's unified Outbox delivers the auto reply through BiliOutbox (WBI nav + send_msg once).
+      // M3: no Source template ack for the owner; their reply comes from the accepted ticket's worker.
       await h.runtime.sendReplies()
       await h.runtime.effects.idle('notice')
       expect(h.runtime.effects.pending('notice', `bili:dm:${OWNER}:k-new`)).toBe(false)
-      // Auto reply was recorded as a Bili Outbox record (not a generic channel receipt).
-      expect(h.runtime.biliOutbox.receipt(`bili:auto-dm:${OWNER}:k-new`)).toMatchObject({
-        purpose: 'auto_dm_reply', status: 'sent', delivery: 'sent', attempts: 1, quotaBucket: 'dm',
-      })
-      expect(h.runtime.outbox.status(`bili:auto-dm:${OWNER}:k-new`)).toBe('sent')
-      expect(h.runtime.store.replyStatus(`bili:auto-dm:${OWNER}:k-new`)).toBe('sent')
-      expect(calls.filter(call => call.startsWith('send:'))).toHaveLength(1)
-      expect(calls.find(call => call.startsWith('send:'))).toContain('在的')
+      expect(h.runtime.biliOutbox.receipt(`bili:auto-dm:${OWNER}:k-new`)).toBeUndefined()
+      expect(h.runtime.outbox.status(`bili:auto-dm:${OWNER}:k-new`)).toBeUndefined()
+      expect(calls.filter(call => call.startsWith('send:'))).toHaveLength(0)
       // Owner DM notice went through the existing durable notice effect and was injected into the main Session.
       const mainAgent = h.agents.get(h.runtime.orchestratorSessionId) as unknown as { inject: { mock: { calls: unknown[][] } } } | undefined
       expect(JSON.stringify(mainAgent?.inject.mock.calls ?? [])).toContain('bili_dm')
