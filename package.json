@@ -20,7 +20,8 @@
     "./locale/*.json": "./locale/*.json",
     "./local-watch": "./lib/local-watch.js",
     "./bili-comments-watch": "./lib/bili-comments-watch.js",
-    "./bili-dm-watch": "./lib/bili-dm-watch.js"
+    "./bili-dm-watch": "./lib/bili-dm-watch.js",
+    "./bili-watch": "./lib/bili-watch.js"
   },
   "files": [
     "lib",

@@ -29,9 +29,13 @@ const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.confi
 it('defines the worker preset Executor Sessions run under, with a shell that moves long commands to the background', async () => {
   const rows = await patched()
   expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-local',
-    'dsh-superagent-bili-comments', 'dsh-superagent-bili-dm', 'dsh-superagent-worker-preset', 'dsh-superagent-router-preset',
+    'dsh-superagent-bili-comments', 'dsh-superagent-bili-dm', 'dsh-superagent-bili', 'dsh-superagent-worker-preset', 'dsh-superagent-router-preset',
     'dsh-superagent-researcher-preset'])
+  // v1.5: the two legacy B站 SourceKinds stay as disabled compatibility code; the single unified `bili` Source is on.
+  expect(rows.find(row => row.id === 'dsh-superagent-bili-comments')).toMatchObject({ name: 'dsh-superagent/bili-comments-watch', disabled: true })
   expect(rows.find(row => row.id === 'dsh-superagent-bili-dm')).toMatchObject({ name: 'dsh-superagent/bili-dm-watch', disabled: true })
+  expect(rows.find(row => row.id === 'dsh-superagent-bili')).toMatchObject({ name: 'dsh-superagent/bili-watch' })
+  expect(rows.find(row => row.id === 'dsh-superagent-bili')?.disabled).toBeFalsy()
   const preset = presetOf(rows, WORKER_PRESET)
   expect(preset.id).toBe(WORKER_PRESET)
   const plugins = flat(preset.plugins)

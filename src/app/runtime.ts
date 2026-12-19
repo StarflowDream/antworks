@@ -37,6 +37,7 @@ import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
+import { BiliOutbox } from './bili-outbox.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
@@ -48,6 +49,7 @@ import { installFrontPolicy } from './front-policy.ts'
 import { installFrontControls } from './front-controls.ts'
 import { TaskService } from './task-service.ts'
 import { frontKind, withFrontPolicy } from '../sources/front.ts'
+import type { BiliConfig } from '../sources/bili.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
@@ -124,6 +126,8 @@ export class Runtime extends Service implements SourceHost {
   readonly executor: DshExecutor
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
+  /** Concrete unified Bilibili outbox sharing this Runtime's Effects/'reply' queue. */
+  readonly biliOutbox: BiliOutbox
   readonly engine: Engine
   readonly passes: Passes
   readonly ready: Promise<void>
@@ -230,7 +234,11 @@ export class Runtime extends Service implements SourceHost {
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(orchestratorSessionId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
-      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
+      const biliOutbox = this.biliOutbox = new BiliOutbox({
+        store, effects, paused: () => this.paused(),
+        config: () => { const instance = sources.instance<BiliConfig>('bili'); return instance?.enabled ? instance.config : undefined },
+      })
+      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(), bili: biliOutbox })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor, flow: store.flow, questions: store.questions,
@@ -257,7 +265,7 @@ export class Runtime extends Service implements SourceHost {
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.taskService = new TaskService({ store, engine, settings: this.settings, executor: this.executor,
         configured: () => setup.configured(), requestPass: () => { this.passes.request() } })
-      this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
+      this.sourceDeps = { store, engine, outbox, commands, sources, notifyMain: (name, value, summary) => sessions.notify(name, value, summary), get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources, taskService: this.taskService,

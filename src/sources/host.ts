@@ -61,6 +61,11 @@ export interface SourceContext {
   }
   triggers: { get(id: string): Trigger | undefined; /** The newest Trigger on a Thread. */ latest(thread: string): Trigger | undefined }
   notify(message: OutboundMessage): void
+  /**
+   * Sends a durable background notice to the main Session (the existing `notice` effect: injected without waking).
+   * Used by the unified `bili` Source for owner/Azure DM notices; optional so older test contexts stay valid.
+   */
+  notifyMain?(name: string, value: Record<string, unknown>, summary: string): void
   /** Reports the state of one of this kind's declared health entries; throws for undeclared entry names. */
   report(entry: string, health: Health): void
 }

@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { key, threadKey, type ChannelRef, type CommandRecord, type Decision, type FlowRepository, type OutboundMessage, type QuestionRepository, type ReplyStatus,
   type Repositories, type Thread, type ThreadFact, type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
-import { KV, type Family, type Key } from '../kv.ts'
+import { KV, record, type Family, type Key } from '../kv.ts'
 import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
 import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, migrateTo12, tooOld } from './migration.ts'
 import { createBridgeRepository, type FlowBridgeRepository } from './bridge-store.ts'
@@ -21,8 +21,31 @@ import {
 export interface TimelinePlace { at: string; id: string }
 /** Why a message was dropped: its conversation can never receive it (`channelGone`), or its Source no longer listens to it (`channelIgnored`). */
 export type DropReason = 'channelGone' | 'channelIgnored'
-/** Outbound message receipt tracked in the outbox from the moment it is queued (`pending`, `sent`, or `dropped`); delivery attempt counts live on its `reply` effect. */
-export interface Receipt extends OutboundMessage { status: ReplyStatus; dropped?: { at: string; reason: DropReason } }
+/** Detailed delivery state of a Bili Outbox record; the generic `status` stays `pending | sent | dropped` for the core. */
+export type ReceiptDelivery = 'queued' | 'sending' | 'backlog' | 'sent' | 'failed' | 'gone' | 'unknown'
+/**
+ * Outbound message receipt tracked in the outbox from the moment it is queued (`pending`, `sent`, or `dropped`);
+ * delivery attempt counts live on its `reply` effect. Bili Outbox records live in the same table and add the
+ * idempotency purpose / inbound identity / detailed delivery state / quota and remote receipt fields.
+ */
+export interface Receipt extends OutboundMessage {
+  status: ReplyStatus
+  dropped?: { at: string; reason: DropReason }
+  purpose?: string
+  inboundEventId?: string
+  replyKind?: string
+  clientRequestId?: string
+  delivery?: ReceiptDelivery
+  attempts?: number
+  remoteReceipt?: { at: string; msgKey?: string; rpid?: string }
+  lastError?: string
+  quotaDay?: string
+  quotaBucket?: string
+  quotaReserved?: boolean
+  backlog?: boolean
+  backlogReason?: string
+  updatedAt?: string
+}
 /** A dropped outbound message receipt, with the timestamp and reason it was dropped. */
 export type Dropped = Receipt & { dropped: { at: string; reason: DropReason } }
 /** Saved settings snapshot with the policy version and ticket notifications it produced (`internal` saves have no origin). */
@@ -328,8 +351,16 @@ export class Store implements Repositories {
   /** Read-only queries for management views, orchestrator tools, and source polling (see `storeReads`). */
   readonly read: ReturnType<typeof storeReads>
 
-  /** Delivery status of a queued message; receipts are retained permanently so message IDs are idempotent. */
-  replyStatus(id: string): ReplyStatus | undefined { return this.receipts.get(id)?.status }
+  /**
+   * Delivery status of a queued message; receipts are retained permanently so message IDs are idempotent.
+   * Bili Outbox records use a derived idempotency id, so outbound message ids resolve through the alias KV record.
+   */
+  replyStatus(id: string): ReplyStatus | undefined {
+    const direct = this.receipts.get(id)?.status
+    if (direct) return direct
+    const alias = this.get<string>(record('bili:out:alias:' + id))
+    return alias ? this.receipts.get(alias)?.status : undefined
+  }
   /** Outbox message receipts for channel delivery; only `Outbox` writes to `receipts`. */
   readonly receipts = {
     get: (id: string): Receipt | undefined => this.values<Receipt>('SELECT value FROM outbox WHERE id = ?', id)[0],
@@ -346,6 +377,10 @@ export class Store implements Repositories {
     add: (message: OutboundMessage): boolean => {
       const receipt: Receipt = { ...message, status: 'pending' }
       return Number(this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)').run(message.id, JSON.stringify(receipt)).changes) > 0
+    },
+    /** Inserts or replaces one full receipt record (used by the Bili Outbox for its extended fields). */
+    put: (receipt: Receipt): void => {
+      this.db.prepare('INSERT INTO outbox (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(receipt.id, JSON.stringify(receipt))
     },
     /**
      * Marks a pending receipt as sent or dropped (with drop reason and timestamp), recreating the receipt if the message

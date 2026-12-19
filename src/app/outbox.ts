@@ -4,6 +4,7 @@ import type { Commands } from '../infra/commands.ts'
 import { checkedImText } from '../infra/text.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { FAILURES_BEFORE_ERROR, Later, type Effects } from './effects.ts'
+import type { BiliOutbox } from './bili-outbox.ts'
 import type { Store } from './store.ts'
 
 export interface OutboxHost {
@@ -11,6 +12,8 @@ export interface OutboxHost {
   readonly effects: Pick<Effects, 'enqueue' | 'cancel' | 'handle' | 'idle'>
   readonly sources: Pick<SourceRegistry, 'instance' | 'channelAllowed' | 'send'>
   readonly commands: Commands
+  /** Unified Bili Outbox collaborator; every `channel.source === 'bili'` message is recorded and delivered by it. */
+  readonly bili?: BiliOutbox
   paused(): boolean
 }
 
@@ -25,15 +28,23 @@ export class Outbox implements OutboxPort {
   }
   /** Record a message receipt and enqueue its delivery effect atomically; duplicate message IDs are ignored. */
   send(message: OutboundMessage): void {
+    // Bilibili has its own Outbox record semantics (idempotency, quota, cooldown, unknown) in the same queue.
+    if (message.channel.source === 'bili' && this.host.bili) { this.host.bili.enqueueFromOutbound(message); return }
     // Validate IM reply length here; acknowledgements are already validated when decided.
     if (message.kind === 'reply' && message.channel.source === 'feishu') checkedImText(message.text)
     const { store, effects } = this.host
     store.atomic(() => { if (store.receipts.add(message)) effects.enqueue('reply', message.id, {}) })
   }
-  status(id: string): ReplyStatus | undefined { return this.host.store.receipts.get(id)?.status }
+  status(id: string): ReplyStatus | undefined {
+    return this.host.store.receipts.get(id)?.status ?? this.host.bili?.receipt(id)?.status
+  }
   withdraw(id: string): void {
     const { store, effects } = this.host
-    store.atomic(() => { if (store.receipts.withdraw(id)) effects.cancel('reply', id) })
+    store.atomic(() => {
+      const receipt = store.receipts.get(id)
+      if (receipt?.channel.source === 'bili') this.host.bili?.withdraw(receipt)
+      if (store.receipts.withdraw(id)) effects.cancel('reply', id)
+    })
   }
   sent(): Promise<void> { return this.host.effects.idle('reply') }
   private async deliver(id: string): Promise<void> {
@@ -44,6 +55,7 @@ export class Outbox implements OutboxPort {
     // Hold later messages for the same ticket and conversation behind an earlier pending message until it exceeds the failure threshold.
     if (store.receipts.behind(id, FAILURES_BEFORE_ERROR)) throw new Later('An earlier message of this ticket to this conversation waits')
     if (!sources.channelAllowed(receipt.channel)) { store.receipts.settle(receipt, 'channelIgnored'); return }
+    if (receipt.channel.source === 'bili' && this.host.bili) { await this.host.bili.deliver(receipt); return }
     // A permanently unreachable target (such as a recalled message or deleted Issue) settles as `channelGone` so its receipt prevents retries.
     const result = await sources.send(receipt, commands)
     if (result === 'waiting') throw new Later('The Source is not installed')

@@ -23,7 +23,7 @@ import { z } from 'zod'
 import { key, type OutboundMessage, type Trigger } from '../core/index.ts'
 import { record } from '../kv.ts'
 import {
-  BILI_USER_AGENT, BiliOutboundError, biliCookieHeader, credentialFile, getWbiMixinKey, loadCredential, settleBiliDelivery, signWbiQuery,
+  BILI_USER_AGENT, BiliOutboundError, biliCookieHeader, credentialFile, getWbiMixinKey, loadCredential, networkFailureOutcome, settleBiliDelivery, signWbiQuery,
   type BiliCredential,
 } from './bili-api.ts'
 import { sourceContext, type SourceContext } from './host.ts'
@@ -257,10 +257,10 @@ export async function sendDmMessage(cred: BiliCredential, uid: string, text: str
     try {
       res = await fetchImpl(API + '/web_im/v1/web_im/send_msg?' + signed.query, { method: 'POST', headers, body, signal: controller.signal })
     } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') throw new BiliOutboundError('B站私信发送请求超时（可能已发出，重试有重复风险）', true)
-      throw new BiliOutboundError('B站私信发送网络请求失败：' + (error instanceof Error ? error.message : String(error)), true)
+      if (error instanceof Error && error.name === 'AbortError') throw new BiliOutboundError('B站私信发送请求超时（可能已发出，重试有重复风险）', true, 'unknown')
+      throw new BiliOutboundError('B站私信发送网络请求失败：' + (error instanceof Error ? error.message : String(error)), true, networkFailureOutcome(error))
     }
-    if (res.status === 412) throw new BiliOutboundError('B站 412 风控，私信未发出（等 10 分钟以上再试，已停止自动重试）', false)
+    if (res.status === 412) throw new BiliOutboundError('B站 412 风控，私信未发出（等 10 分钟以上再试，已停止自动重试）', false, 'terminal', true)
     let data: any
     try { data = await res.json() } catch { throw new BiliOutboundError('B站私信接口返回非 JSON（可能风控），私信未发出：HTTP ' + res.status, false) }
     if (!data || data.code !== 0) {

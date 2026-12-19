@@ -16,15 +16,20 @@
       name: dsh-superagent/local-watch
       disabled: true
     # Bilibili comments Source (added 2026-12-16): new top-level comments on my videos become events.
-    # The profile enables it with config (see superagent profile cordis.patch.yml).
+    # Deprecated 2026-12-20 (v1.5): superseded by `dsh-superagent-bili` below; kept only as disabled compatibility code.
     - id: dsh-superagent-bili-comments
       name: dsh-superagent/bili-comments-watch
       disabled: true
     # Bilibili direct messages Source (added 2026-12-17): new incoming DMs become events; the first round only seeds seen messages.
-    # The profile enables it with config (see superagent profile cordis.patch.yml).
+    # Deprecated 2026-12-20 (v1.5): superseded by `dsh-superagent-bili` below; kept only as disabled compatibility code.
     - id: dsh-superagent-bili-dm
       name: dsh-superagent/bili-dm-watch
       disabled: true
+    # Unified Bilibili Source (added 2026-12-20, v1.5): ONE `bili` SourceKind for comments + DMs, one poll loop,
+    # one credential, one seen/cursor/state, shared 412 cooldown/quota, with the single Bili Outbox in src/app.
+    # Enabled here per the task; live profile switch (removing old profile overrides) is an explicit M2 step.
+    - id: dsh-superagent-bili
+      name: dsh-superagent/bili-watch
     # The default engineering worker preset (WORKER_PRESET in src/app/sessions.ts); research tickets use the researcher preset below, and the main Session has its own.
     # It is DSH's `standard` preset with only what a worker needs, and a shell whose foreground command moves to a background job
     # after 5 seconds, so a long command does not hold back a person's message, which the Session takes at its next step. Left
