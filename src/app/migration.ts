@@ -1,11 +1,12 @@
 /**
- * Migrates a schema 10 database to schema 11 in a single transaction so runtime readers never convert legacy shapes.
+ * Migrates schema 10 and 11 databases to schema 12 in one transaction so runtime readers never convert legacy shapes.
+ * Schema 10 runs `migrateTo11` and then `migrateTo12`; schema 11 runs only `migrateTo12`.
  * Databases older than schema 10 are rejected: this version cannot migrate them.
  */
 import { basename } from 'node:path'
 import { z } from 'zod'
 import { isoTime, said, type AcceptMode, type AdmissionCell, type ChannelRef, type Decision, type Execution, type Follow, type MandateBasis,
-  type Reason, type Thread, type Ticket, type TicketInput, type TriggerDisposition } from '../core/index.ts'
+  type QuestionRecord, type Reason, type Thread, type Ticket, type TicketInput, type TriggerDisposition } from '../core/index.ts'
 import { feishuChatLink } from '../sources/feishu-channel.ts'
 import { POLL_HORIZON_MS } from '../sources/poll.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../policy.ts'
@@ -17,7 +18,7 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */
@@ -88,6 +89,55 @@ export function migrateTo11(store: Store): void {
   }
   step('the reasons', () => { reasonsAsCodes(store) })
   step('the Triggers\' times', () => { triggerTimes(store) })
+}
+/**
+ * Backfill schema 12 Questions from the legacy `ticket.attention` compatibility projection of each open ticket: one
+ * `open`, version 1 Question per ticket, without touching closed tickets, `ticket.attention` itself, facts, notices,
+ * wakes or the legacy `front` effects. `asked_at` prefers the latest report's `at`, then the ticket's `updatedAt`, then
+ * `createdAt`; the attention id is reused unless another ticket's Question already holds it, in which case a stable
+ * `migrated-question:<ticketId>` id is used. Running it again skips tickets that already have a Question row.
+ */
+export function migrateTo12(store: Store): void {
+  store.atomic(() => {
+    for (const ticket of store.tickets.open()) {
+      if (ticket.attention === undefined || ticket.attention === null) continue
+      // Any Question for this ticket means the backfill already ran (or the ticket was migrated); never add a second one.
+      if (store.questions.listByTicket(ticket.id).length > 0) continue
+      step(`the Question for ticket ${ticket.id}`, () => {
+        const attention = ticket.attention as unknown as { id?: unknown; question?: unknown; triggerId?: unknown }
+        const question: QuestionRecord = {
+          question_id: migratedQuestionId(store, ticket.id, typeof attention.id === 'string' && attention.id !== '' ? attention.id : undefined),
+          ticket_id: ticket.id,
+          text: attention.question as string,
+          version: 1,
+          status: 'open',
+          asked_at: migratedAskedAt(ticket),
+          ...typeof attention.triggerId === 'string' && attention.triggerId !== '' ? { trigger_id: attention.triggerId } : {},
+        }
+        store.questions.save(question)
+      })
+    }
+  })
+}
+/** The id of the Question a legacy attention becomes: its own id when free, else a stable id derived from the ticket. */
+function migratedQuestionId(store: Store, ticketId: string, attentionId: string | undefined): string {
+  if (attentionId !== undefined && store.questions.get(attentionId) === undefined) return attentionId
+  const base = `migrated-question:${ticketId}`
+  if (store.questions.get(base) === undefined) return base
+  for (let suffix = 2; ; suffix++) {
+    const candidate = `${base}:${suffix}`
+    if (store.questions.get(candidate) === undefined) return candidate
+  }
+}
+/** When a legacy attention was asked: the latest report time available, otherwise when the ticket was last updated. */
+function migratedAskedAt(ticket: Ticket): string {
+  for (const assignment of [...ticket.assignments ?? []].reverse()) {
+    const at = assignment.report?.at
+    if (typeof at === 'string' && at !== '') return at
+  }
+  if (typeof ticket.updatedAt === 'string' && ticket.updatedAt !== '') return ticket.updatedAt
+  if (typeof ticket.createdAt === 'string' && ticket.createdAt !== '') return ticket.createdAt
+  return new Date().toISOString()
 }
 /**
  * Normalize trigger and thread timestamps to fixed-width millisecond ISO strings so lexicographical text order matches

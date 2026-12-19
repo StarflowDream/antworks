@@ -5,7 +5,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
-import { basisOf, reasonsOf, withoutCopies } from '../src/app/migration.ts'
+import { basisOf, migrateTo12, reasonsOf, withoutCopies } from '../src/app/migration.ts'
+import { FLOW_FACT_SCHEMA_VERSION, FlowConflictError, FlowValidationError, NON_TERMINAL_QUESTION_STATUSES, TERMINAL_QUESTION_STATUSES,
+  type FlowFactInput, type QuestionRecord } from '../src/core/index.ts'
 import { Prompts, composePrompt, defaultPrompts } from '../src/app/prompts.ts'
 import { masterPrompt } from '../src/app/context.ts'
 
@@ -13,11 +15,15 @@ let directory: string
 beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'orchestrator-migration-')) })
 afterEach(() => { rmSync(directory, { recursive: true, force: true }) })
 
-/** Seed a SQLite database in the schema 10 layout (including the legacy `outbox.sent` column and `inbox` table). */
+/**
+ * Seed a SQLite database in the schema 10 layout (including the legacy `outbox.sent` column and `inbox` table), without
+ * the schema 12 flow tables so every open runs the full migration that creates them.
+ */
 function schema10(path: string, records: Record<string, unknown>, rows: { ticket?: object[]; decision?: object[]; thread?: object[]; trigger?: object[] } = {}): void {
   new Store(path).close()
   const db = new DatabaseSync(path)
   db.exec('DROP TABLE outbox; CREATE TABLE outbox (id TEXT PRIMARY KEY, value TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0)')
+  db.exec(`DROP TABLE flow_fact; DROP TABLE question; DROP TABLE notice; DROP TABLE wake; DROP TABLE bridge_cursor; DROP TABLE command`)
   const set = (name: string, value: unknown) => db.prepare('INSERT INTO kv VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(name, JSON.stringify(value))
   set('schema', 10)
   for (const [name, value] of Object.entries(records)) set(name, value)
@@ -202,7 +208,7 @@ it('changes nothing when one step fails: the database stays at schema 10 as it w
     updatedAt: '2', mandate: mandate({ via: 'listed' }), meta: { sourceTriggerId: 'trig-1', workspace: '/w/fix-1' } }
   // The current settings must validate; an invalid value aborts the migration transaction.
   schema10(path, { settings: { executor: { maxWorkers: 'many' } } }, { ticket: [ticket] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 11 failed: the settings: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: the settings: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t1'").get()!.value))).toMatchObject({ meta: { workspace: '/w/fix-1' } })
@@ -475,7 +481,7 @@ it('names the ticket it stopped at when a ticket does not read, and leaves the d
   const path = join(directory, 'db.sqlite')
   const { inputs: _inputs, ...broken } = ticket10('t9')
   schema10(path, {}, { ticket: [broken] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 11 failed: ticket t9: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: ticket t9: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t9'").get()!.value))).toEqual(broken)
@@ -535,5 +541,474 @@ it('delivers the candidate of an Eval in progress at the upgrade again, so its d
   const store = new Store(path)
   const effects = store.db.prepare("SELECT key, value FROM effect WHERE kind = 'assessment'").all().map(row => [row.key, JSON.parse(String(row.value))])
   expect(effects).toEqual([['e9', { triggerId: 'issue-9' }]])
+  store.close()
+})
+
+const tableNames = (db: DatabaseSync) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => String(row.name))
+const indexNames = (db: DatabaseSync) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'").all().map(row => String(row.name))
+const columnsOf = (db: DatabaseSync, table: string) => db.prepare('SELECT name FROM pragma_table_xinfo(?)').all(table).map(row => String(row.name))
+const rowCount = (db: DatabaseSync, table: string) => Number(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n)
+
+it('opens a new database directly at schema 12 with the flow tables and their indexes', () => {
+  const path = join(directory, 'db.sqlite')
+  const store = new Store(path)
+  expect(SCHEMA_VERSION).toBe(12)
+  expect(store.get(KV.store.schema)).toBe(12)
+  expect(tableNames(store.db)).toEqual(expect.arrayContaining(['flow_fact', 'question', 'notice', 'wake', 'bridge_cursor', 'command']))
+  expect(indexNames(store.db)).toEqual(expect.arrayContaining(['flow_fact_ticket', 'flow_fact_kind', 'flow_fact_question',
+    'question_one_live_per_ticket', 'notice_consumer_coalesce', 'notice_consumer_state', 'wake_consumer_status', 'command_ticket', 'command_question']))
+  expect(columnsOf(store.db, 'flow_fact')).toEqual(['seq', 'event_id', 'kind', 'ticket_id', 'question_id', 'occurred_at', 'value'])
+  expect(columnsOf(store.db, 'question')).toEqual(expect.arrayContaining(['id', 'ticket_id', 'value', 'live_ticket']))
+  expect(columnsOf(store.db, 'notice')).toEqual(expect.arrayContaining(['notice_id', 'consumer_id', 'coalesce_key', 'state', 'revision', 'value']))
+  expect(columnsOf(store.db, 'wake')).toEqual(expect.arrayContaining(['wake_id', 'consumer_id', 'status', 'value']))
+  expect(columnsOf(store.db, 'bridge_cursor')).toEqual(['consumer_id', 'last_seq', 'updated_at', 'value'])
+  expect(columnsOf(store.db, 'command')).toEqual(expect.arrayContaining(['command_id', 'tool', 'actor', 'ticket_id', 'question_id', 'status', 'created_at', 'value']))
+  for (const table of ['flow_fact', 'question', 'notice', 'wake', 'bridge_cursor', 'command']) expect(rowCount(store.db, table)).toBe(0)
+  expect(String(store.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'question_one_live_per_ticket'").get()?.sql))
+    .toMatch(/CREATE UNIQUE INDEX/)
+  store.close()
+  // Reopening a schema 12 database is a no-op, not another migration.
+  const again = new Store(path)
+  expect(again.get(KV.store.schema)).toBe(12)
+  expect(tableNames(again.db)).toEqual(expect.arrayContaining(['flow_fact', 'question', 'notice', 'wake', 'bridge_cursor', 'command']))
+  again.close()
+})
+
+/** A ticket record in the schema 11 shape, as a schema 11 build persisted it. */
+const ticket11 = (id: string, fields: Record<string, unknown> = {}) => ({
+  id, title: `Ticket ${id}`, decisionId: 'd1', channels: [], assignments: [], inputs: [], undelivered: [],
+  mandate: mandate({ via: 'listed' }), origin: { triggerId: 'trig-1', triggerIds: ['trig-1'] },
+  createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', ...fields,
+})
+
+/** Create a raw SQLite database matching the schema 11 tables, before the schema 12 flow tables existed. */
+function lastSchema11(path: string): DatabaseSync {
+  const db = new DatabaseSync(path)
+  db.exec(`PRAGMA journal_mode=WAL;
+    CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE trigger (id TEXT PRIMARY KEY, value TEXT NOT NULL, at TEXT NOT NULL);
+    CREATE TABLE disposition (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE thread (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE ticket (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE decision (id TEXT PRIMARY KEY, thread TEXT NOT NULL, value TEXT NOT NULL);
+    CREATE TABLE outbox (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE trigger_thread (thread TEXT NOT NULL, id TEXT NOT NULL, at TEXT NOT NULL, human INTEGER NOT NULL, PRIMARY KEY (thread, id));
+    CREATE TABLE effect (kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, seq INTEGER NOT NULL,
+      generation INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', due INTEGER NOT NULL,
+      since TEXT NOT NULL, PRIMARY KEY (kind, key));
+    CREATE INDEX trigger_at ON trigger(at);
+    CREATE INDEX trigger_thread_at ON trigger_thread(thread, at);
+    CREATE INDEX decision_thread ON decision(thread);
+    CREATE INDEX effect_due ON effect(kind, due, seq);`)
+  db.prepare('INSERT INTO kv VALUES (?,?)').run('schema', '11')
+  return db
+}
+
+it('migrates schema 11 to 12 only: backfills open attention once, keeps closed tickets alone, and leaves front effects unreplayed', () => {
+  const path = join(directory, 'db.sqlite')
+  const db = lastSchema11(path)
+  const legacyEffect = { kind: 'front', key: 'front:t-report:attention', value: JSON.stringify({ text: 'old wake', requestId: 'r1' }), seq: 1,
+    generation: 0, attempts: 0, error: '', due: 0, since: '2026-12-01T00:00:00.000Z' }
+  const tickets = [
+    ticket11('t-plain'),
+    ticket11('t-closed', { ended: { at: '2026-12-01T11:00:00.000Z', by: 'executor', outcome: 'completed' },
+      attention: { id: 'q-closed', question: 'Already done?', triggerId: 'trig-8' } }),
+    ticket11('t-dup', { updatedAt: '2026-12-03T00:00:00.000Z', attention: { id: 'q-report', question: 'A reused legacy id?' } }),
+    ticket11('t-report', { updatedAt: '2026-12-01T09:00:00.000Z', attention: { id: 'q-report', question: 'Which branch?', triggerId: 'trig-7' },
+      assignments: [{ id: 'a1', state: 'running', createdAt: '2026-12-01T09:00:00.000Z',
+        report: { state: 'blocked', summary: 'Need a decision', at: '2026-12-01T10:00:00.000Z' } }] }),
+    ticket11('t-updated', { updatedAt: '2026-12-02T08:00:00.000Z', attention: { id: 'q-updated', question: 'When is it due?' } }),
+  ]
+  for (const ticket of tickets) db.prepare('INSERT INTO ticket VALUES (?,?)').run(ticket.id, JSON.stringify(ticket))
+  db.prepare('INSERT INTO effect (kind, key, value, seq, generation, attempts, error, due, since) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run(legacyEffect.kind, legacyEffect.key, legacyEffect.value, legacyEffect.seq, legacyEffect.generation, legacyEffect.attempts, legacyEffect.error, legacyEffect.due, legacyEffect.since)
+  db.prepare('INSERT INTO kv VALUES (?,?)').run('github-read:kept-by-11-12', '{}')
+  db.close()
+
+  const store = new Store(path)
+  expect(store.get(KV.store.schema)).toBe(12)
+  // migrateTo11 did not run: its cache cleanup and ticket rewrites are schema 10 concerns only.
+  expect(store.get('github-read:kept-by-11-12')).toEqual({})
+  expect(store.tickets.get('t-report')).toEqual(tickets[3])
+  expect(store.tickets.get('t-closed')!.attention).toEqual({ id: 'q-closed', question: 'Already done?', triggerId: 'trig-8' })
+  const reportQuestion = { question_id: 'q-report', ticket_id: 't-report', text: 'Which branch?', version: 1, status: 'open',
+    asked_at: '2026-12-01T10:00:00.000Z', trigger_id: 'trig-7' }
+  expect(store.questions.listByTicket('t-report')).toEqual([reportQuestion])
+  expect(store.questions.get('q-report')).toEqual(reportQuestion)
+  expect(store.questions.openByTicket('t-report')).toEqual(reportQuestion)
+  const updatedQuestion = { question_id: 'q-updated', ticket_id: 't-updated', text: 'When is it due?', version: 1, status: 'open',
+    asked_at: '2026-12-02T08:00:00.000Z' }
+  expect(store.questions.listByTicket('t-updated')).toEqual([updatedQuestion])
+  expect(store.questions.get('q-updated')).toEqual(updatedQuestion)
+  expect(store.questions.get('q-updated')).not.toHaveProperty('trigger_id')
+  // A legacy attention id already used by another ticket falls back to a stable migration id instead of clobbering it.
+  expect(store.questions.openByTicket('t-dup')).toMatchObject({ question_id: 'migrated-question:t-dup', ticket_id: 't-dup', status: 'open',
+    asked_at: '2026-12-03T00:00:00.000Z', text: 'A reused legacy id?' })
+  expect(store.questions.listByTicket('t-dup')[0]).not.toHaveProperty('trigger_id')
+  // Tickets without attention and closed tickets get no Question; attention stays a compatibility projection.
+  expect(store.questions.listByTicket('t-plain')).toEqual([])
+  expect(store.questions.listByTicket('t-closed')).toEqual([])
+  expect(store.questions.get('q-closed')).toBeUndefined()
+  expect(store.tickets.get('t-plain')!.attention).toBeUndefined()
+  // No fact, notice, wake, cursor or command is written; the old front effect is neither replayed nor rewritten.
+  expect(store.flow.listAfter(0)).toEqual([])
+  for (const table of ['flow_fact', 'notice', 'wake', 'bridge_cursor', 'command']) expect(rowCount(store.db, table)).toBe(0)
+  expect(store.db.prepare('SELECT kind, key, value, seq, generation, attempts, error, due, since FROM effect').all()).toEqual([legacyEffect])
+  // Calling the backfill directly and upgrading from schema 11 again add nothing.
+  migrateTo12(store)
+  migrateTo12(store)
+  expect(store.questions.listByTicket('t-report')).toHaveLength(1)
+  expect(rowCount(store.db, 'question')).toBe(3)
+  store.close()
+  const raw = new DatabaseSync(path)
+  raw.prepare("UPDATE kv SET value='11' WHERE key='schema'").run()
+  raw.close()
+  const again = new Store(path)
+  expect(again.get(KV.store.schema)).toBe(12)
+  expect(rowCount(again.db, 'question')).toBe(3)
+  expect(again.questions.listByTicket('t-report')).toEqual([reportQuestion])
+  expect(again.tickets.get('t-report')).toEqual(tickets[3])
+  expect(again.db.prepare('SELECT kind, key, value FROM effect').all()).toEqual([{ kind: legacyEffect.kind, key: legacyEffect.key, value: legacyEffect.value }])
+  again.close()
+})
+
+it('upgrades schema 10 straight to 12: backfills open attention from report.at or updatedAt, skips closed tickets, and writes no facts', () => {
+  const path = join(directory, 'db.sqlite')
+  const legacy = (id: string, fields: Record<string, unknown>) => ({
+    id, title: `Ticket ${id}`, decisionId: 'd1', mandate: mandate({ via: 'listed' }), channels: [], inputs: [], undelivered: [],
+    assignments: [], state: 'open', summary: '', createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T09:00:00.000Z', ...fields,
+  })
+  const report = legacy('t10-report', { attention: { id: 'q10-report', question: 'Which branch?', triggerId: 'trig-10' },
+    assignments: [{ id: 'a1', state: 'running', createdAt: '2026-12-01T09:00:00.000Z',
+      report: { state: 'blocked', summary: 'Need an answer', at: '2026-12-01T10:00:00.000Z' } }] })
+  const updated = legacy('t10-updated', { updatedAt: '2026-12-02T08:00:00.000Z', attention: { id: 'q10-updated', question: 'When is it due?' } })
+  const closed = legacy('t10-closed', { state: 'ended', summary: 'Done', ended: { at: '2026-12-01T11:00:00.000Z', by: 'executor', outcome: 'completed' },
+    attention: { id: 'q10-closed', question: 'Closed question?', triggerId: 'trig-11' } })
+  const inferredClosed = legacy('t10-inferred-closed', { state: 'ended', updatedAt: '2026-12-01T12:00:00.000Z',
+    attention: { id: 'q10-inferred', question: 'Also closed?' } })
+  schema10(path, {}, { ticket: [legacy('t10-plain', {}), report, updated, closed, inferredClosed] })
+  const raw = new DatabaseSync(path)
+  raw.prepare('INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?,?,?,?,?,?)')
+    .run('front', 'front:t10-report:attention', JSON.stringify({ text: 'old front wake', requestId: 'r-old' }), 1, 0, '')
+  raw.close()
+
+  const store = new Store(path)
+  expect(store.questions.listByTicket('t10-report')).toEqual([{ question_id: 'q10-report', ticket_id: 't10-report', text: 'Which branch?',
+    version: 1, status: 'open', asked_at: '2026-12-01T10:00:00.000Z', trigger_id: 'trig-10' }])
+  expect(store.questions.listByTicket('t10-updated')).toEqual([{ question_id: 'q10-updated', ticket_id: 't10-updated', text: 'When is it due?',
+    version: 1, status: 'open', asked_at: '2026-12-02T08:00:00.000Z' }])
+  expect(store.questions.listByTicket('t10-plain')).toEqual([])
+  expect(store.questions.get('q10-closed')).toBeUndefined()
+  expect(store.questions.get('q10-inferred')).toBeUndefined()
+  expect(store.questions.openByTicket('t10-closed')).toBeUndefined()
+  expect(store.questions.listByTicket('t10-inferred-closed')).toEqual([])
+  // The old attention remains on the ticket as a compatibility projection.
+  expect(store.tickets.get('t10-report')!.attention).toEqual({ id: 'q10-report', question: 'Which branch?', triggerId: 'trig-10' })
+  expect(store.tickets.get('t10-closed')!.attention).toEqual({ id: 'q10-closed', question: 'Closed question?', triggerId: 'trig-11' })
+  for (const table of ['flow_fact', 'notice', 'wake', 'bridge_cursor', 'command']) expect(rowCount(store.db, table)).toBe(0)
+  expect(store.db.prepare('SELECT kind, key, value FROM effect ORDER BY seq').all()).toEqual([{ kind: 'front', key: 'front:t10-report:attention',
+    value: JSON.stringify({ text: 'old front wake', requestId: 'r-old' }) }])
+  migrateTo12(store)
+  expect(rowCount(store.db, 'question')).toBe(2)
+  store.close()
+  const again = new Store(path)
+  expect(again.get(KV.store.schema)).toBe(12)
+  expect(again.questions.listByTicket('t10-report')).toHaveLength(1)
+  expect(rowCount(again.db, 'question')).toBe(2)
+  again.close()
+})
+
+it('rolls back a failed schema 11 to 12 migration entirely: schema, tables, tickets and effects are as they were', () => {
+  const path = join(directory, 'db.sqlite')
+  const db = lastSchema11(path)
+  const bad = ticket11('t-bad', { attention: { id: 'q-bad', question: 42 } })
+  const good = ticket11('t-good', { attention: { id: 'q-good', question: 'Will this roll back?' } })
+  // `tickets.open()` is newest first: insert the bad ticket first so the good one is written before the failure.
+  for (const ticket of [bad, good]) db.prepare('INSERT INTO ticket VALUES (?,?)').run(ticket.id, JSON.stringify(ticket))
+  db.prepare('INSERT INTO kv VALUES (?,?)').run('github-read:marker', '{}')
+  db.prepare('INSERT INTO effect (kind, key, value, seq, generation, attempts, error, due, since) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run('front', 'front:t-bad', '{"text":"old"}', 1, 0, 0, '', 0, '')
+  db.close()
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 11: its migration to schema 12 failed: the Question for ticket t-bad: /)
+  const raw = new DatabaseSync(path)
+  expect(raw.prepare("SELECT value FROM kv WHERE key = 'schema'").get()).toEqual({ value: '11' })
+  for (const table of ['flow_fact', 'question', 'notice', 'wake', 'bridge_cursor', 'command']) expect(tableNames(raw)).not.toContain(table)
+  expect(raw.prepare('SELECT id, value FROM ticket ORDER BY rowid').all().map(row => [String(row.id), JSON.parse(String(row.value))]))
+    .toEqual([bad, good].map(ticket => [ticket.id, ticket]))
+  expect(raw.prepare('SELECT kind, key, value FROM effect').all()).toEqual([{ kind: 'front', key: 'front:t-bad', value: '{"text":"old"}' }])
+  expect(raw.prepare("SELECT value FROM kv WHERE key = 'github-read:marker'").get()).toEqual({ value: '{}' })
+  raw.close()
+})
+
+it('rolls back schema 10 to 12 as one transaction when the Question backfill fails after the schema 11 steps ran', () => {
+  const path = join(directory, 'db.sqlite')
+  const legacy = (id: string, attention: object) => ({
+    id, title: `Ticket ${id}`, decisionId: 'd1', mandate: mandate({ via: 'listed' }), channels: [], inputs: [], undelivered: [],
+    assignments: [], state: 'open', summary: '', createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-02T00:00:00.000Z', attention,
+  })
+  const bad = legacy('t-bad10', { id: 'q-bad10', question: 7 })
+  const good = legacy('t-good10', { id: 'q-good10', question: 'Roll me back too?' })
+  schema10(path, { 'github-read:marker': {} }, { ticket: [bad, good] })
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: the Question for ticket t-bad10: /)
+  const raw = new DatabaseSync(path)
+  expect(raw.prepare("SELECT value FROM kv WHERE key = 'schema'").get()).toEqual({ value: '10' })
+  for (const table of ['flow_fact', 'question', 'notice', 'wake', 'bridge_cursor', 'command']) expect(tableNames(raw)).not.toContain(table)
+  // The schema 11 ticket rewrites also rolled back: legacy fields (`state`, `summary`, `meta`) are still there.
+  expect(raw.prepare('SELECT id, value FROM ticket ORDER BY rowid').all().map(row => [String(row.id), JSON.parse(String(row.value))]))
+    .toEqual([bad, good].map(ticket => [ticket.id, ticket]))
+  // migrateTo11's cache cleanup rolled back with everything else.
+  expect(raw.prepare("SELECT value FROM kv WHERE key = 'github-read:marker'").get()).toEqual({ value: '{}' })
+  raw.close()
+})
+
+const factInput = (eventId: string, extra: Partial<FlowFactInput> = {}): FlowFactInput => ({
+  event_id: eventId, kind: 'task.accepted', occurred_at: '2026-12-19T10:00:00.000Z', wake: 'quiet', priority: 'normal', ticket_id: 't1', ...extra,
+})
+
+it('appends flow facts in seq order, stores the complete fact as JSON, and lists them after a seq cursor', () => {
+  const path = join(directory, 'flow.sqlite')
+  let store = new Store(path)
+  const first = store.flow.append(factInput('e1'))
+  expect(first).toMatchObject({ seq: 1, event_id: 'e1', schema_version: FLOW_FACT_SCHEMA_VERSION, kind: 'task.accepted',
+    ticket_id: 't1', occurred_at: '2026-12-19T10:00:00.000Z', wake: 'quiet', priority: 'normal' })
+  expect(Number.isNaN(Date.parse(first.recorded_at))).toBe(false)
+  const secondInput = factInput('e2', {
+    kind: 'attention.raised', wake: 'must', priority: 'urgent', ticket_version: 3, assignment_id: 'a1', report_id: 'r1', question_id: 'q1',
+    submission_id: 's1', state: 'blocked', outcome: 'waiting', title: 'Need an answer', summary: 'Which branch?', summary_truncated: false,
+    reason_code: 'needsPerson', source_ref: { trigger_id: 'trig-1', actor: 'ou_alice' }, caused_by: { command_id: 'c1', event_id: 'e1' },
+    coalesce_key: 'ticket:t1:attention', supersedes: ['q0'], payload: { question_version: 1, nested: { ok: true } },
+    occurred_at: '2026-12-19T10:00:01.000Z', recorded_at: '2026-12-19T10:00:02.000Z',
+  })
+  const second = store.flow.append(secondInput)
+  expect(second).toEqual({ ...secondInput, seq: 2, schema_version: FLOW_FACT_SCHEMA_VERSION })
+  const { ticket_id: _noTicket, ...thirdInput } = factInput('e3', { kind: 'task.submitted', occurred_at: '2026-12-19T10:00:03.000Z' })
+  const third = store.flow.append(thirdInput)
+  expect(third).toMatchObject({ seq: 3, event_id: 'e3', kind: 'task.submitted' })
+  expect(third).not.toHaveProperty('ticket_id')
+
+  // listAfter is strictly greater than its cursor, ascending, and respects the limit.
+  expect(store.flow.listAfter(0)).toEqual([first, second, third])
+  expect(store.flow.listAfter(0).map(item => item.seq)).toEqual([1, 2, 3])
+  expect(store.flow.listAfter(1)).toEqual([second, third])
+  expect(store.flow.listAfter(1, 1)).toEqual([second])
+  expect(store.flow.listAfter(0, 2)).toEqual([first, second])
+  expect(store.flow.listAfter(2)).toEqual([third])
+  expect(store.flow.listAfter(3)).toEqual([])
+  expect(store.flow.get('e2')).toEqual(second)
+  expect(store.flow.get('missing')).toBeUndefined()
+
+  // Columns index the fact and value holds the complete fact, including seq.
+  const rows = store.db.prepare('SELECT seq, event_id, kind, ticket_id, question_id, occurred_at, value FROM flow_fact ORDER BY seq').all()
+  expect(rows.map(row => ({ seq: row.seq, event_id: row.event_id, kind: row.kind, ticket_id: row.ticket_id, question_id: row.question_id,
+    occurred_at: row.occurred_at }))).toEqual([
+    { seq: 1, event_id: 'e1', kind: 'task.accepted', ticket_id: 't1', question_id: null, occurred_at: '2026-12-19T10:00:00.000Z' },
+    { seq: 2, event_id: 'e2', kind: 'attention.raised', ticket_id: 't1', question_id: 'q1', occurred_at: '2026-12-19T10:00:01.000Z' },
+    { seq: 3, event_id: 'e3', kind: 'task.submitted', ticket_id: null, question_id: null, occurred_at: '2026-12-19T10:00:03.000Z' },
+  ])
+  expect(rows.map(row => JSON.parse(String(row.value)))).toEqual([first, second, third])
+
+  // Facts survive reopening the database.
+  store.close()
+  store = new Store(path)
+  expect(store.flow.listAfter(0)).toEqual([first, second, third])
+  expect(store.flow.get('e2')).toEqual(second)
+  store.close()
+})
+
+it('keeps flow_fact append idempotent on event_id: a duplicate returns the original fact and never overwrites it', () => {
+  const store = new Store(join(directory, 'flow.sqlite'))
+  const original = store.flow.append(factInput('e1', { title: 'Original', payload: { attempt: 1 } }))
+  const duplicate = store.flow.append(factInput('e1', { kind: 'task.failed', wake: 'must', priority: 'urgent', title: 'Overwritten?',
+    ticket_id: 't2', occurred_at: '2026-12-20T00:00:00.000Z', summary: 'different', payload: { attempt: 2 } }))
+  expect(duplicate).toEqual(original)
+  expect(store.flow.get('e1')).toEqual(original)
+  expect(store.flow.listAfter(0)).toEqual([original])
+  expect(store.db.prepare('SELECT COUNT(*) AS n FROM flow_fact').get()).toEqual({ n: 1 })
+  expect(JSON.parse(String(store.db.prepare("SELECT value FROM flow_fact WHERE event_id = 'e1'").get()!.value))).toEqual(original)
+  // A duplicate inside a caller's transaction behaves the same and does not use the next seq.
+  expect(store.atomic(() => store.flow.append(factInput('e1', { title: 'Changed again' })))).toEqual(original)
+  expect(store.flow.append(factInput('e2')).seq).toBe(2)
+  store.close()
+})
+
+it('rolls a flow append back with its surrounding transaction and validates input before writing', () => {
+  const store = new Store(join(directory, 'flow.sqlite'))
+  const first = store.flow.append(factInput('e1'))
+  expect(() => store.atomic(() => {
+    expect(store.flow.append(factInput('e2'))).toMatchObject({ seq: 2 })
+    expect(store.flow.get('e2')).toBeDefined()
+    throw new Error('rollback')
+  })).toThrow('rollback')
+  expect(store.flow.get('e2')).toBeUndefined()
+  expect(store.flow.listAfter(0)).toEqual([first])
+  // The rolled-back insert did not consume a seq.
+  expect(store.flow.append(factInput('e3'))).toMatchObject({ seq: 2, event_id: 'e3' })
+  expect(store.flow.listAfter(0).map(item => item.event_id)).toEqual(['e1', 'e3'])
+
+  const { event_id: _missing, ...withoutEventId } = factInput('bad')
+  const invalid: Array<[unknown, RegExp]> = [
+    [withoutEventId, /event_id/],
+    [{ ...factInput('bad'), event_id: '' }, /event_id/],
+    [{ ...factInput('bad'), kind: 'task.bogus' }, /kind/],
+    [{ ...factInput('bad'), wake: 'never' }, /wake/],
+    [{ ...factInput('bad'), priority: 'immediate' }, /priority/],
+    [{ ...factInput('bad'), occurred_at: '' }, /occurred_at/],
+    [{ ...factInput('bad'), recorded_at: '' }, /recorded_at/],
+    [{ ...factInput('bad'), schema_version: 0 }, /schema_version/],
+    [{ ...factInput('bad'), ticket_version: 1.5 }, /ticket_version/],
+    [{ ...factInput('bad'), summary: 'x'.repeat(1001) }, /summary/],
+    [{ ...factInput('bad'), summary_truncated: 'yes' }, /summary_truncated/],
+    [{ ...factInput('bad'), payload: ['not', 'an', 'object'] }, /payload/],
+    [{ ...factInput('bad'), supersedes: ['ok', 3] }, /supersedes/],
+    [{ ...factInput('bad'), source_ref: 'trigger:1' }, /source_ref/],
+    [{ ...factInput('bad'), caused_by: [] }, /caused_by/],
+  ]
+  for (const [input, message] of invalid) {
+    expect(() => store.flow.append(input as FlowFactInput)).toThrow(FlowValidationError)
+    expect(() => store.flow.append(input as FlowFactInput)).toThrow(message)
+  }
+  // 1000 characters is allowed once truncated/flagged by the producer.
+  expect(store.flow.append(factInput('e4', { summary: 'x'.repeat(1000), summary_truncated: true }))).toMatchObject({ seq: 3, event_id: 'e4' })
+  expect(store.flow.listAfter(0).map(item => item.event_id)).toEqual(['e1', 'e3', 'e4'])
+
+  expect(() => store.flow.listAfter(-1)).toThrow(FlowValidationError)
+  expect(() => store.flow.listAfter(0, 0)).toThrow(FlowValidationError)
+  expect(() => store.flow.listAfter(0, 1.5)).toThrow(FlowValidationError)
+  store.close()
+})
+
+const questionRecord = (id: string, ticket: string, status: QuestionRecord['status'] = 'open', extra: Partial<QuestionRecord> = {}): QuestionRecord => ({
+  question_id: id, ticket_id: ticket, text: `Question ${id}?`, version: 1, status, asked_at: '2026-12-19T10:00:00.000Z', ...extra,
+})
+
+it('saves, reads, updates and lists Questions of a ticket oldest first, across reopen', () => {
+  const path = join(directory, 'questions.sqlite')
+  let store = new Store(path)
+  const q1 = questionRecord('q1', 't1', 'open', { assignment_id: 'a1', trigger_id: 'trig-1', respond_via: 'front' })
+  store.questions.save(q1)
+  expect(store.questions.get('q1')).toEqual(q1)
+  expect(store.questions.openByTicket('t1')).toEqual(q1)
+  expect(store.questions.listByTicket('t1')).toEqual([q1])
+  expect(store.questions.get('missing')).toBeUndefined()
+  expect(store.questions.openByTicket('t2')).toBeUndefined()
+  expect(store.questions.listByTicket('t2')).toEqual([])
+
+  // The same row moves through its states in place: the live slot stays the same Question.
+  const answered = { ...q1, status: 'answered_pending_delivery' as const, answered_at: '2026-12-19T10:01:00.000Z', answer_input_id: 'in-1' }
+  store.questions.save(answered)
+  expect(store.questions.get('q1')).toEqual(answered)
+  expect(store.questions.openByTicket('t1')).toEqual(answered)
+  const delivered = { ...answered, status: 'delivered_to_worker' as const, delivered_at: '2026-12-19T10:02:00.000Z' }
+  store.questions.save(delivered)
+  expect(store.questions.openByTicket('t1')).toEqual(delivered)
+  const read = { ...delivered, status: 'read_by_worker' as const, read_at: '2026-12-19T10:03:00.000Z' }
+  store.questions.save(read)
+  expect(store.questions.get('q1')).toEqual(read)
+  expect(store.questions.listByTicket('t1')).toEqual([read])
+
+  // A terminal status frees the slot; the next Question is appended after the old one.
+  const resolved = { ...read, status: 'resolved' as const, resolved_at: '2026-12-19T10:04:00.000Z', resolved_by: 'report' }
+  store.questions.save(resolved)
+  expect(store.questions.openByTicket('t1')).toBeUndefined()
+  expect(store.questions.listByTicket('t1')).toEqual([resolved])
+  const q2 = questionRecord('q2', 't1', 'open', { text: 'Anything else?', asked_at: '2026-12-19T10:05:00.000Z' })
+  store.questions.save(q2)
+  expect(store.questions.openByTicket('t1')).toEqual(q2)
+  expect(store.questions.listByTicket('t1')).toEqual([resolved, q2])
+  // Updating the old, terminal row does not move its position in the list.
+  const resolvedLater = { ...resolved, resolved_by: 'worker' }
+  store.questions.save(resolvedLater)
+  expect(store.questions.listByTicket('t1')).toEqual([resolvedLater, q2])
+
+  store.close()
+  store = new Store(path)
+  expect(store.questions.get('q1')).toEqual(resolvedLater)
+  expect(store.questions.openByTicket('t1')).toEqual(q2)
+  expect(store.questions.listByTicket('t1')).toEqual([resolvedLater, q2])
+  store.close()
+})
+
+it('allows at most one non-terminal Question per ticket and frees the slot on every terminal status', () => {
+  const store = new Store(join(directory, 'questions.sqlite'))
+  for (const status of NON_TERMINAL_QUESTION_STATUSES) {
+    const ticket = `t-${status}`
+    const first = questionRecord(`${ticket}-a`, ticket, status)
+    store.questions.save(first)
+    expect(store.questions.openByTicket(ticket)).toEqual(first)
+    for (const nextStatus of NON_TERMINAL_QUESTION_STATUSES) {
+      let caught: unknown
+      try { store.questions.save(questionRecord(`${ticket}-b-${nextStatus}`, ticket, nextStatus)) } catch (error) { caught = error }
+      expect(caught).toBeInstanceOf(FlowConflictError)
+      expect((caught as Error).message).toContain(`ticket ${ticket} already has non-terminal question ${ticket}-a`)
+      expect((caught as Error).message).toContain(`${ticket}-b-${nextStatus}`)
+      expect(store.questions.get(`${ticket}-b-${nextStatus}`)).toBeUndefined()
+    }
+    expect(store.questions.listByTicket(ticket)).toEqual([first])
+    expect(store.questions.openByTicket(ticket)).toEqual(first)
+  }
+  for (const status of TERMINAL_QUESTION_STATUSES) {
+    const ticket = `t-${status}`
+    const ended = questionRecord(`${ticket}-old`, ticket, status)
+    store.questions.save(ended)
+    expect(store.questions.openByTicket(ticket)).toBeUndefined()
+    const live = questionRecord(`${ticket}-new`, ticket, 'open')
+    store.questions.save(live)
+    expect(store.questions.openByTicket(ticket)).toEqual(live)
+    expect(store.questions.listByTicket(ticket)).toEqual([ended, live])
+  }
+  store.close()
+})
+
+it('enforces the single non-terminal Question invariant in SQLite through the generated column and unique index', () => {
+  const store = new Store(join(directory, 'questions.sqlite'))
+  const insert = store.db.prepare('INSERT INTO question (id, ticket_id, value) VALUES (?, ?, ?)')
+  insert.run('raw-open', 't-raw', JSON.stringify(questionRecord('raw-open', 't-raw', 'open')))
+  for (const status of NON_TERMINAL_QUESTION_STATUSES) {
+    expect(() => insert.run(`raw-second-${status}`, 't-raw', JSON.stringify(questionRecord(`raw-second-${status}`, 't-raw', status))))
+      .toThrow(/UNIQUE constraint failed: question\.live_ticket/)
+  }
+  // A terminal Question for the same ticket is allowed alongside the live one.
+  insert.run('raw-cancelled', 't-raw', JSON.stringify(questionRecord('raw-cancelled', 't-raw', 'cancelled')))
+  expect(store.questions.openByTicket('t-raw')).toEqual(questionRecord('raw-open', 't-raw', 'open'))
+  expect(store.questions.listByTicket('t-raw').map(item => item.question_id)).toEqual(['raw-open', 'raw-cancelled'])
+  // Once the live row moves to a terminal status in place, a different non-terminal Question fits.
+  store.questions.save(questionRecord('raw-open', 't-raw', 'resolved'))
+  insert.run('raw-delivery-failed', 't-raw', JSON.stringify(questionRecord('raw-delivery-failed', 't-raw', 'delivery_failed')))
+  expect(store.questions.openByTicket('t-raw')).toEqual(questionRecord('raw-delivery-failed', 't-raw', 'delivery_failed'))
+  expect(() => insert.run('raw-second-open', 't-raw', JSON.stringify(questionRecord('raw-second-open', 't-raw', 'open'))))
+    .toThrow(/UNIQUE constraint failed: question\.live_ticket/)
+  store.close()
+})
+
+it('validates Question status and record fields before writing, leaving any existing row untouched', () => {
+  const store = new Store(join(directory, 'questions.sqlite'))
+  const original = questionRecord('q1', 't1', 'open')
+  store.questions.save(original)
+  const invalid: Array<[unknown, RegExp]> = [
+    [{ ...original, status: 'waiting' }, /status/],
+    [{ ...original, status: undefined }, /status/],
+    [{ ...original, question_id: '' }, /question_id/],
+    [{ ...original, ticket_id: '' }, /ticket_id/],
+    [{ ...original, text: 42 }, /text/],
+    [{ ...original, version: 0 }, /version/],
+    [{ ...original, version: 1.5 }, /version/],
+    [{ ...original, version: '1' }, /version/],
+    [{ ...original, asked_at: '' }, /asked_at/],
+    [{ ...original, answered_at: 42 }, /answered_at/],
+    [{ ...original, respond_via: 'mail' }, /respond_via/],
+    [{ ...original, trigger_id: 7 }, /trigger_id/],
+  ]
+  for (const [input, message] of invalid) {
+    expect(() => store.questions.save(input as QuestionRecord)).toThrow(FlowValidationError)
+    expect(() => store.questions.save(input as QuestionRecord)).toThrow(message)
+    expect(store.questions.get('q1')).toEqual(original)
+    expect(store.questions.listByTicket('t1')).toEqual([original])
+  }
+  // Extra fields on a typed record are kept as given rather than silently dropped.
+  const withExtra = { ...original, status: 'answered_pending_delivery' as const, future_field: { keep: true } } as QuestionRecord
+  store.questions.save(withExtra)
+  expect(store.questions.get('q1')).toEqual(withExtra)
+  expect(() => store.questions.save({ ...withExtra, status: 'bogus' as never })).toThrow(FlowValidationError)
+  expect(store.questions.get('q1')).toEqual(withExtra)
   store.close()
 })

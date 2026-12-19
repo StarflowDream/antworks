@@ -2,13 +2,19 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type ThreadFact,
-  type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
+import { key, threadKey, type ChannelRef, type Decision, type FlowRepository, type OutboundMessage, type QuestionRepository, type ReplyStatus,
+  type Repositories, type Thread, type ThreadFact, type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { KV, type Family, type Key } from '../kv.ts'
 import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
-import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, tooOld } from './migration.ts'
+import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, migrateTo12, tooOld } from './migration.ts'
 import { Versions } from './versions.ts'
 import { storeReads } from './store-read.ts'
+import {
+  ANSWER_CHANNELS, FLOW_FACT_KINDS, FLOW_FACT_PRIORITIES, FLOW_FACT_SCHEMA_VERSION, FLOW_FACT_WAKES, FLOW_SUMMARY_MAX,
+  QUESTION_STATUSES, isTerminalQuestionStatus, FlowConflictError, FlowValidationError,
+  type FlowFact, type FlowFactInput, type FlowFactKind, type FlowFactPriority, type FlowFactWake,
+  type QuestionRecord, type QuestionStatus,
+} from '../core/index.ts'
 
 /** A Trigger's position on its thread timeline, ordered by timestamp and then `id` as tie-breaker. */
 export interface TimelinePlace { at: string; id: string }
@@ -50,15 +56,22 @@ export { SCHEMA_VERSION }
  */
 export class Store implements Repositories {
   readonly db: DatabaseSync
+  /** Append-only local flow facts (`flow_fact`), created with the schema 12 tables. */
+  readonly flow: FlowRepository
+  /** Question records (`question`); at most one per ticket may have a non-terminal status. */
+  readonly questions: QuestionRepository
   /**
-   * Opens or creates the SQLite database at `path`, migrating schema 10 to schema 11 in a single transaction.
+   * Opens or creates the SQLite database at `path`, migrating schema 10 (through 11) and schema 11 to schema 12 in a
+   * single transaction, and creating the local flow tables when absent.
    * @param report - Receives errors thrown by `afterCommit` callbacks without failing the committed transaction.
-   * @throws When the database schema is older than `OLDEST_SCHEMA` (10), newer than `SCHEMA_VERSION` (11), or when migration fails; in every case the database file is left unchanged and the SQLite handle is closed so a later attempt in the same process can open it.
+   * @throws When the database schema is older than `OLDEST_SCHEMA` (10), newer than `SCHEMA_VERSION` (12), or when migration fails; in every case the database file is left unchanged and the SQLite handle is closed so a later attempt in the same process can open it.
    */
   constructor(path: string, private readonly report: (error: unknown) => void = () => {}) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     this.read = storeReads(this.db)
+    this.flow = createFlowRepository(this)
+    this.questions = createQuestionRepository(this)
     try {
       chmodSync(path, 0o600)
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
@@ -85,8 +98,12 @@ export class Store implements Repositories {
             CREATE INDEX IF NOT EXISTS decision_thread ON decision(thread);
             CREATE INDEX IF NOT EXISTS effect_due ON effect(kind, due, seq);
           `)
+          this.db.exec(FLOW_SCHEMA)
           this.addColumns()
-          if (migrating) migrateTo11(this)
+          if (version !== undefined && version < SCHEMA_VERSION) {
+            if (version < 11) migrateTo11(this)
+            migrateTo12(this)
+          }
           if (version !== SCHEMA_VERSION) this.set(KV.store.schema, SCHEMA_VERSION)
         })
       } catch (error) {
@@ -289,3 +306,260 @@ export class Store implements Repositories {
 }
 export { key, threadKey }
 export type { ChannelRef }
+
+/** The subset of `Store` the flow repositories need. */
+export interface FlowDatabase {
+  readonly db: DatabaseSync
+  atomic<T>(operation: () => T): T
+}
+
+/**
+ * Schema 12 tables for the local flow layer, created in the Store's opening transaction.
+ * `question.live_ticket` is the ticket id for any non-terminal status and NULL for a terminal one; its unique index
+ * allows at most one non-terminal Question per ticket while keeping every terminal Question for history.
+ */
+export const FLOW_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS flow_fact (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    ticket_id TEXT,
+    question_id TEXT,
+    occurred_at TEXT NOT NULL,
+    value TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS flow_fact_ticket ON flow_fact(ticket_id, seq);
+  CREATE INDEX IF NOT EXISTS flow_fact_kind ON flow_fact(kind, seq);
+  CREATE INDEX IF NOT EXISTS flow_fact_question ON flow_fact(question_id, seq);
+  CREATE TABLE IF NOT EXISTS question (
+    id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL,
+    value TEXT NOT NULL,
+    live_ticket TEXT GENERATED ALWAYS AS (CASE WHEN value ->> '$.status' IN ('resolved', 'cancelled', 'superseded', 'expired') THEN NULL ELSE ticket_id END) VIRTUAL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS question_one_live_per_ticket ON question(live_ticket);
+  CREATE INDEX IF NOT EXISTS question_ticket ON question(ticket_id);
+  CREATE TABLE IF NOT EXISTS notice (
+    notice_id TEXT PRIMARY KEY,
+    consumer_id TEXT NOT NULL,
+    coalesce_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    value TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS notice_consumer_coalesce ON notice(consumer_id, coalesce_key);
+  CREATE INDEX IF NOT EXISTS notice_consumer_state ON notice(consumer_id, state);
+  CREATE TABLE IF NOT EXISTS wake (
+    wake_id TEXT PRIMARY KEY,
+    consumer_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    value TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS wake_consumer_status ON wake(consumer_id, status);
+  CREATE TABLE IF NOT EXISTS bridge_cursor (
+    consumer_id TEXT PRIMARY KEY,
+    last_seq INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    value TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS command (
+    command_id TEXT PRIMARY KEY,
+    tool TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    ticket_id TEXT,
+    question_id TEXT,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    value TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS command_ticket ON command(ticket_id);
+  CREATE INDEX IF NOT EXISTS command_question ON command(question_id);
+  CREATE INDEX IF NOT EXISTS command_status ON command(status, created_at);
+`
+
+const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
+const fail = (message: string): never => { throw new FlowValidationError(message) }
+const requireText = (value: unknown, field: string): string => {
+  if (typeof value !== 'string' || value === '') fail(`${field} must be a non-empty string`)
+  return value as string
+}
+const optionalString = (record: Record<string, unknown>, field: string): void => {
+  if (record[field] !== undefined && typeof record[field] !== 'string') fail(`${field} must be a string when present`)
+}
+const json = (value: unknown, subject: string): string => {
+  try {
+    const serialized = JSON.stringify(value)
+    if (serialized === undefined) return fail(`${subject} must be JSON-serializable`)
+    return serialized
+  } catch (error) {
+    return fail(`${subject} must be JSON-serializable: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+const isUniqueViolation = (error: unknown, target: string): boolean =>
+  error instanceof Error && error.message.includes('UNIQUE constraint failed') && error.message.includes(target)
+
+function validateSourceRef(value: unknown): void {
+  if (!isObject(value)) fail('source_ref must be an object when present')
+  const ref = value as Record<string, unknown>
+  if (ref.channel !== undefined && !isObject(ref.channel)) fail('source_ref.channel must be an object when present')
+  if (ref.trigger_id !== undefined && typeof ref.trigger_id !== 'string') fail('source_ref.trigger_id must be a string when present')
+  if (ref.actor !== undefined && typeof ref.actor !== 'string') fail('source_ref.actor must be a string when present')
+}
+function validateCausedBy(value: unknown): void {
+  if (!isObject(value)) fail('caused_by must be an object when present')
+  const by = value as Record<string, unknown>
+  for (const field of ['command_id', 'event_id', 'trigger_id']) {
+    if (by[field] !== undefined && typeof by[field] !== 'string') fail(`caused_by.${field} must be a string when present`)
+  }
+}
+
+/** Validates an append input, fills the defaults for `recorded_at`/`schema_version`, and returns the fact without `seq`. */
+function normalizeFlowFactInput(input: FlowFactInput): Omit<FlowFact, 'seq'> {
+  if (!isObject(input)) fail('a FlowFact must be an object')
+  const record = input as unknown as Record<string, unknown>
+  const eventId = requireText(record.event_id, 'event_id')
+  if (!(FLOW_FACT_KINDS as readonly unknown[]).includes(record.kind)) fail(`kind must be one of ${FLOW_FACT_KINDS.join(', ')}`)
+  const occurredAt = requireText(record.occurred_at, 'occurred_at')
+  const recordedAt = record.recorded_at === undefined ? new Date().toISOString() : requireText(record.recorded_at, 'recorded_at')
+  const schemaVersion = record.schema_version === undefined ? FLOW_FACT_SCHEMA_VERSION : record.schema_version
+  if (!Number.isInteger(schemaVersion) || (schemaVersion as number) < 1) fail('schema_version must be a positive integer')
+  if (!(FLOW_FACT_WAKES as readonly unknown[]).includes(record.wake)) fail(`wake must be one of ${FLOW_FACT_WAKES.join(', ')}`)
+  if (!(FLOW_FACT_PRIORITIES as readonly unknown[]).includes(record.priority)) fail(`priority must be one of ${FLOW_FACT_PRIORITIES.join(', ')}`)
+  for (const field of ['ticket_id', 'assignment_id', 'report_id', 'question_id', 'submission_id', 'state', 'outcome', 'title', 'reason_code', 'coalesce_key']) {
+    optionalString(record, field)
+  }
+  if (record.ticket_version !== undefined && (!Number.isInteger(record.ticket_version) || (record.ticket_version as number) < 1)) {
+    fail('ticket_version must be a positive integer')
+  }
+  if (record.summary !== undefined) {
+    if (typeof record.summary !== 'string') fail('summary must be a string when present')
+    if ((record.summary as string).length > FLOW_SUMMARY_MAX) {
+      fail(`summary must be at most ${FLOW_SUMMARY_MAX} characters; truncate it and set summary_truncated`)
+    }
+  }
+  if (record.summary_truncated !== undefined && typeof record.summary_truncated !== 'boolean') fail('summary_truncated must be a boolean when present')
+  if (record.source_ref !== undefined) validateSourceRef(record.source_ref)
+  if (record.caused_by !== undefined) validateCausedBy(record.caused_by)
+  if (record.supersedes !== undefined) {
+    if (!Array.isArray(record.supersedes) || !record.supersedes.every(item => typeof item === 'string' && item !== '')) {
+      fail('supersedes must be an array of non-empty strings when present')
+    }
+  }
+  if (record.payload !== undefined && !isObject(record.payload)) fail('payload must be an object when present')
+  const { seq: _seq, ...rest } = record
+  const fact = {
+    ...rest, event_id: eventId, kind: record.kind as FlowFactKind, occurred_at: occurredAt, recorded_at: recordedAt,
+    schema_version: schemaVersion as number, wake: record.wake as FlowFactWake, priority: record.priority as FlowFactPriority,
+  } as unknown as Omit<FlowFact, 'seq'>
+  json(fact, 'a FlowFact')
+  return fact
+}
+
+/** Validates a Question record and returns it ready to store; unknown extra fields are preserved. */
+function normalizeQuestionRecord(record: QuestionRecord): QuestionRecord {
+  if (!isObject(record)) fail('a QuestionRecord must be an object')
+  const input = record as unknown as Record<string, unknown>
+  const questionId = requireText(input.question_id, 'question_id')
+  const ticketId = requireText(input.ticket_id, 'ticket_id')
+  if (typeof input.text !== 'string') fail('text must be a string')
+  if (!QUESTION_STATUSES.includes(input.status as QuestionStatus)) fail(`status must be one of ${QUESTION_STATUSES.join(', ')}`)
+  if (!Number.isInteger(input.version) || (input.version as number) < 1) fail('version must be a positive integer')
+  const askedAt = requireText(input.asked_at, 'asked_at')
+  for (const field of ['assignment_id', 'answered_at', 'answer_input_id', 'delivered_at', 'read_at', 'resolved_at', 'resolved_by', 'respond_via', 'trigger_id']) {
+    optionalString(input, field)
+  }
+  if (input.respond_via !== undefined && !(ANSWER_CHANNELS as readonly unknown[]).includes(input.respond_via)) {
+    fail(`respond_via must be one of ${ANSWER_CHANNELS.join(', ')}`)
+  }
+  const question = {
+    ...input, question_id: questionId, ticket_id: ticketId, text: input.text, version: input.version, status: input.status, asked_at: askedAt,
+  } as unknown as QuestionRecord
+  json(question, 'a QuestionRecord')
+  return question
+}
+
+const flowFactFromRow = (row: Record<string, unknown>): FlowFact => {
+  const fact = JSON.parse(String(row.value)) as FlowFact
+  const seq = Number(row.seq)
+  return fact.seq === seq ? fact : { ...fact, seq }
+}
+
+/** Builds the append-only flow fact repository over an open Store database. */
+export function createFlowRepository(store: FlowDatabase): FlowRepository {
+  const { db } = store
+  const byEvent = (eventId: string): FlowFact | undefined => {
+    const row = db.prepare('SELECT seq, value FROM flow_fact WHERE event_id = ?').get(eventId)
+    return row ? flowFactFromRow(row as Record<string, unknown>) : undefined
+  }
+  const write = (fact: Omit<FlowFact, 'seq'>): FlowFact => store.atomic(() => {
+    // event_id is the idempotency key: an earlier fact is returned untouched, never replaced.
+    const existing = byEvent(fact.event_id)
+    if (existing) return existing
+    const info = db.prepare('INSERT INTO flow_fact (event_id, kind, ticket_id, question_id, occurred_at, value) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(fact.event_id, fact.kind, fact.ticket_id ?? null, fact.question_id ?? null, fact.occurred_at, JSON.stringify({ ...fact, seq: 0 }))
+    const seq = Number(info.lastInsertRowid)
+    const saved: FlowFact = { ...fact, seq }
+    db.prepare('UPDATE flow_fact SET value = ? WHERE seq = ?').run(JSON.stringify(saved), seq)
+    return saved
+  })
+  return {
+    append(input) {
+      const fact = normalizeFlowFactInput(input)
+      try { return write(fact) } catch (error) {
+        // Another connection may have appended the same event_id between our lookup and insert.
+        if (isUniqueViolation(error, 'flow_fact.event_id')) {
+          const existing = byEvent(fact.event_id)
+          if (existing) return existing
+        }
+        throw error
+      }
+    },
+    get(eventId) { return byEvent(eventId) },
+    listAfter(afterSeq, limit = 100) {
+      if (!Number.isInteger(afterSeq) || afterSeq < 0) fail('afterSeq must be a non-negative integer')
+      if (!Number.isInteger(limit) || limit < 1) fail('limit must be a positive integer')
+      const rows = db.prepare('SELECT seq, value FROM flow_fact WHERE seq > ? ORDER BY seq ASC LIMIT ?').all(afterSeq, limit)
+      return rows.map(row => flowFactFromRow(row as Record<string, unknown>))
+    },
+  }
+}
+
+/** Builds the Question repository over an open Store database. */
+export function createQuestionRepository(store: FlowDatabase): QuestionRepository {
+  const { db } = store
+  const byId = (questionId: string): QuestionRecord | undefined => {
+    const row = db.prepare('SELECT value FROM question WHERE id = ?').get(questionId)
+    return row ? JSON.parse(String(row.value)) as QuestionRecord : undefined
+  }
+  return {
+    save(record) {
+      const question = normalizeQuestionRecord(record)
+      if (!isTerminalQuestionStatus(question.status)) {
+        const other = db.prepare('SELECT id FROM question WHERE live_ticket = ? AND id <> ?').get(question.ticket_id, question.question_id)
+        if (other) {
+          throw new FlowConflictError(`ticket ${question.ticket_id} already has non-terminal question ${String(other.id)}; cannot save ${question.question_id} as ${question.status}`)
+        }
+      }
+      try {
+        db.prepare(`INSERT INTO question (id, ticket_id, value) VALUES (?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET ticket_id = excluded.ticket_id, value = excluded.value`)
+          .run(question.question_id, question.ticket_id, JSON.stringify(question))
+      } catch (error) {
+        // The unique index on the generated `live_ticket` column is the final authority for the one live Question rule.
+        if (isUniqueViolation(error, 'question.live_ticket')) {
+          throw new FlowConflictError(`ticket ${question.ticket_id} already has a non-terminal question; cannot save ${question.question_id} as ${question.status}`, { cause: error })
+        }
+        throw error
+      }
+    },
+    get(questionId) { return byId(questionId) },
+    listByTicket(ticketId) {
+      return db.prepare('SELECT value FROM question WHERE ticket_id = ? ORDER BY rowid ASC').all(ticketId)
+        .map(row => JSON.parse(String(row.value)) as QuestionRecord)
+    },
+    openByTicket(ticketId) {
+      const row = db.prepare('SELECT value FROM question WHERE live_ticket = ?').get(ticketId)
+      return row ? JSON.parse(String(row.value)) as QuestionRecord : undefined
+    },
+  }
+}
