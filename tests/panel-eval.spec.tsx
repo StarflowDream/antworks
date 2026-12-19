@@ -162,8 +162,8 @@ it('lists each Source\'s bots next to its people and saves them, and sets the Gi
   await click(tab(zh['tab.settings']))
   // The GitHub Source receives only what is addressed to the agent until a switch opens a scope of the repository.
   const github = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent === 'GitHub')!
-  expect([...github.querySelectorAll('.dt-switch-row')].map(row => row.textContent)).toEqual(['接收仓库里的新 Issue', '接收仓库里的新 PR',
-    '接收仓库里的评论', '接收默认分支的 CI'])
+  expect([...github.querySelectorAll('.dt-switch-row')].map(row => row.textContent)).toEqual(['接收所有已配置仓库里的新 Issue', '接收所有已配置仓库里的新 PR',
+    '接收所有已配置仓库里的评论', '接收所有已配置仓库默认分支的 CI'])
   expect([...github.querySelectorAll('[role="switch"]')].slice(1).map(item => item.getAttribute('aria-checked'))).toEqual(['false', 'false',
     'false', 'false'])
   await click(find(zh['term.eval'], '.dt-settings-link'))
@@ -197,10 +197,10 @@ it('shows the GitHub Source\'s switches for what it receives across the reposito
   await click(tab(en['tab.settings']))
   const github = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent === 'GitHub')!
   expect([...github.querySelectorAll('.dt-switch-row')].map(row => [row.textContent, row.querySelector('[role="switch"]')
-    ?.getAttribute('aria-checked')])).toEqual([['Receive new Issues in the repository', 'true'],
-    ['Receive new pull requests in the repository', 'false'], ['Receive comments in the repository', 'false'],
-    ['Receive the default branch\'s CI', 'true']])
-  await click(find('Receive comments in the repository', '[role="switch"]'))
+    ?.getAttribute('aria-checked')])).toEqual([['Receive new Issues in every configured repository', 'true'],
+    ['Receive new pull requests in every configured repository', 'false'], ['Receive comments in every configured repository', 'false'],
+    ['Receive default-branch CI in every configured repository', 'true']])
+  await click(find('Receive comments in every configured repository', '[role="switch"]'))
   await act(async () => { github.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
   expect(server.settings.sources.github!.config).toMatchObject({ observeIssues: true, observeComments: true, observeCi: true })
   await click(find(en['term.eval'], '.dt-settings-link'))

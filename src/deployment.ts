@@ -7,6 +7,7 @@ import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { runAsWorker, sameDirectory, withoutDirectory, workerBin, workerEnvironment } from './infra/environment.ts'
+import { sameName } from './infra/text.ts'
 import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
@@ -70,16 +71,47 @@ export function machineOf(config: DeploymentConfig): Machine {
     ...(front ? { frontSessionId: front } : {}), promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
 
+const RepositoryField = z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name')
+/** One configured repository row; the first row is the primary repository. */
+export const GithubRepositorySchema = z.object({ name: z.string().trim().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'owner/name') }).strict()
+/** Input shape of the GitHub Source account fields; `repository` is the deprecated single-repo alias. */
 export const GithubAccountsSchema = z.object({
-  repository: z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name').default(''),
+  repository: RepositoryField.default(''),
+  repositories: z.array(GithubRepositorySchema).optional(),
   cli: z.string().trim().default(''),
 })
+export interface GithubAccounts { repository: string; repositories?: { name: string }[]; cli: string }
+/** Returns why a configured repository list is unusable, or undefined when it is valid. */
+export function githubRepositoryProblem(value: Pick<GithubAccounts, 'repository' | 'repositories'>): string | undefined {
+  const listed = value.repositories
+  if (!listed?.length) return undefined
+  const names = listed.map(row => row.name)
+  for (let index = 0; index < names.length; index++) {
+    if (names.findIndex(name => sameName(name, names[index]!)) !== index) return `Duplicate repository: ${names[index]}`
+  }
+  if (value.repository && !sameName(names[0]!, value.repository)) return `The first repository must be the primary repository ${value.repository}`
+  return undefined
+}
+/** Normalizes a legacy single `repository` into `repositories`; an explicit `repositories` list wins (including an empty list, which clears both). */
+export function normalizeGithubAccounts<T extends GithubAccounts>(value: T): Omit<T, 'repositories'> & { repository: string; repositories: { name: string }[] } {
+  const repositories = value.repositories !== undefined ? value.repositories : value.repository ? [{ name: value.repository }] : []
+  return { ...value, repository: repositories[0]?.name ?? '', repositories }
+}
+/** Canonical repository names of a normalized or legacy GitHub Source/deployment configuration. */
+export const repositoriesOf = (value: { repository?: string; repositories?: readonly { name: string }[] } | undefined): string[] => {
+  if (!value) return []
+  if (value.repositories !== undefined) return value.repositories.map(row => row.name).filter(Boolean)
+  return value.repository ? [value.repository] : []
+}
 export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
 export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape), feishu: Object.keys(FeishuBotSchema.shape) }
 
 export interface Deployment extends Machine {
+  /** Primary repository (kept as an alias for older single-repository readers). */
   repository: string
+  /** Every configured repository, in configuration order; repositories[0] is primary (optional only for legacy fixtures). */
+  repositories?: string[]
   github: { cli: string; login: string; noreply: string }
   feishu?: FeishuBot
 }
@@ -112,29 +144,35 @@ function parsed<T>(schema: z.ZodType<T>, text: string): T | undefined {
   const result = schema.safeParse(value)
   return result.success ? result.data : undefined
 }
-/** Verify the agent's GitHub CLI identity and push access to the configured repository. */
+/** Verify the agent's GitHub CLI identity and push access to every configured repository. */
 export async function resolveDeployment(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? '', opts: { localOnly?: boolean } = {}): Promise<Deployment> {
   const { stateDir } = machine
-  const accounts = GithubAccountsSchema.parse(github ?? {})
-  const remote = accounts.repository
+  const raw = GithubAccountsSchema.parse(github ?? {})
+  const problem = githubRepositoryProblem(raw)
+  if (problem) throw new SetupError('repositoryInvalid', { output: problem })
+  const accounts = normalizeGithubAccounts(raw)
+  const remotes = accounts.repositories.map(row => row.name)
   // 2026-12-11 本地适配：没有启用的 GitHub Source 时，不要求仓库与 gh CLI。
   // 这台机器只用本地信箱 Source；仓库为空不影响 Eval 与本地执行。
-  if (opts.localOnly) return { ...machine, repository: '', github: { cli: '', login: 'dsh-superagent', noreply: 'dsh-superagent@users.noreply.github.com' } }
-  if (!remote) throw new SetupError('repositoryUnset')
+  if (opts.localOnly) return { ...machine, repository: '', repositories: [], github: { cli: '', login: 'dsh-superagent', noreply: 'dsh-superagent@users.noreply.github.com' } }
+  if (!remotes.length) throw new SetupError('repositoryUnset')
   if (!accounts.cli) throw new SetupError('agentCliUnset')
   let cli: string
   try { cli = executable(accounts.cli, path, workerBin(stateDir)) } catch (error) { throw new SetupError('agentCliMissing', { output: reason(error) }) }
   const text = await probe([cli, 'api', 'user']).catch((error: unknown) => { throw new SetupError('agentCliSignedOut', { output: reason(error) }) })
   const agent = parsed(GithubUser, text)
   if (!agent) throw new SetupError('agentCliNoAccount')
-  // Use the canonical repository name returned by GitHub so renamed repositories match incoming notifications.
-  const access = parsed(RepositoryAccess, await probe([cli, 'api', `repos/${remote}`, '--jq', '{name: .full_name, push: .permissions.push}']).catch((error: unknown) => {
-    throw new SetupError('repositoryUnreadable', { account: agent.login, repository: remote, output: reason(error) })
-  }))
-  if (!access) throw new SetupError('repositoryUnreported', { repository: remote })
-  const repository = access.name
-  if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository })
-  return { ...machine, repository, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
+  // Use the canonical repository names returned by GitHub so renamed repositories match incoming notifications.
+  const canonical: string[] = []
+  for (const remote of remotes) {
+    const access = parsed(RepositoryAccess, await probe([cli, 'api', `repos/${remote}`, '--jq', '{name: .full_name, push: .permissions.push}']).catch((error: unknown) => {
+      throw new SetupError('repositoryUnreadable', { account: agent.login, repository: remote, output: reason(error) })
+    }))
+    if (!access) throw new SetupError('repositoryUnreported', { repository: remote })
+    if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository: access.name })
+    if (!canonical.some(name => sameName(name, access.name))) canonical.push(access.name)
+  }
+  return { ...machine, repository: canonical[0]!, repositories: canonical, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
 }
 
 const AuthStatus = z.object({ appId: z.string().regex(/^cli_[A-Za-z0-9]+$/), brand: z.enum(['feishu', 'lark']).default('feishu'), identities: z.object({ bot: z.object({ status: z.string() }) }) })

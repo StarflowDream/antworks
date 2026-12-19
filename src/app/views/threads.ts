@@ -61,7 +61,7 @@ export function search(host: ViewHost, query: string, links: Pick<TextCache, 'en
   const value = query.trim()
   if (!value) return { tickets: [], items: [], threads: [] }
   const view = snapshot(host)
-  const named = sources.find(value)
+  const named = sources.find(value, host.deployment)
   const terms = new Set([value, ...named.terms])
   for (const [name, url] of links.entries()) if (url === value) terms.add(name.split(':').at(-1)!)
   const found = new Map<string, Trigger>()

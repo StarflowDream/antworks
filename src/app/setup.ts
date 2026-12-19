@@ -1,7 +1,7 @@
 /** Probes repository and account CLIs, configures the worker execution environment and command shims, and tracks setup readiness. */
 import type { Context } from '@deepseek-ai/cordis'
 import { UserError } from '../core/index.ts'
-import { SETUP_FIELDS, resolveDeployment, resolveFeishuBot, workerProbe, type Deployment, type Machine } from '../deployment.ts'
+import { SETUP_FIELDS, repositoriesOf, resolveDeployment, resolveFeishuBot, workerProbe, type Deployment, type Machine } from '../deployment.ts'
 import { agentVariables, applyEnvironment, scopeWorkerShell, verifyEnvironment, withoutDirectory, workerBin, workerEnvironment as workerEnvironmentOf, writeEnvironment }
   from '../infra/environment.ts'
 import type { Settings, SettingsBlock } from '../policy.ts'
@@ -15,7 +15,13 @@ export interface SetupHost {
 }
 
 const setupFields = (settings: Settings) =>
-  JSON.stringify(Object.entries(SETUP_FIELDS).map(([id, keys]) => keys.map(key => settings.sources[id]?.config[key] ?? '')))
+  JSON.stringify(Object.entries(SETUP_FIELDS).map(([id, keys]) => keys.map(key => {
+    const config = settings.sources[id]?.config as { repository?: string; repositories?: { name: string }[] } | undefined
+    // Legacy single-repository and normalized repository-row configs describe the same setup when their lists match.
+    if (id === 'github' && key === 'repositories') return JSON.stringify(repositoriesOf(config))
+    if (id === 'github' && key === 'repository') return repositoriesOf(config)[0] ?? ''
+    return config?.[key as keyof typeof config] ?? ''
+  })))
 export const setupChanged = (before: Settings, after: Settings): boolean => setupFields(before) !== setupFields(after)
 
 /**

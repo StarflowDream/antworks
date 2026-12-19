@@ -4,6 +4,7 @@ import { basename } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
 import type { Deployment } from '../deployment.ts'
+import { sameName } from './text.ts'
 
 const exec = promisify(execFile)
 const TIMEOUT_MS = 90_000
@@ -61,10 +62,21 @@ export class Commands {
    * @param resolved - returns the resolved deployment setup, or throws while setup is still pending.
    * @param environment - variables overriding `process.env` for every command (such as isolated git settings).
    */
-  constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>, private readonly signal: AbortSignal) {}
+  constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>, private readonly signal: AbortSignal,
+    private readonly scopedRepository?: string) {}
   get deployment(): Deployment { return this.resolved() }
-  get repository(): string { return this.deployment.repository }
-  withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal])) : this }
+  /** Repository this Commands targets; the primary repository unless scoped with `withRepository`. */
+  get repository(): string { return this.scopedRepository ?? this.deployment.repository }
+  withSignal(signal?: AbortSignal): Commands {
+    return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal]), this.scopedRepository) : this
+  }
+  /** Returns Commands scoped to another configured repository; the primary scope is this same object so existing spies keep observing calls. */
+  withRepository(repository: string): Commands {
+    const deployment = this.deployment
+    const allowed = deployment.repositories?.length ? deployment.repositories : deployment.repository ? [deployment.repository] : []
+    if (!allowed.some(name => sameName(name, repository))) throw new Error(`GitHub calls are restricted to the configured repositories: ${repository}`)
+    return sameName(repository, this.repository) ? this : new Commands(this.resolved, this.environment, this.signal, repository)
+  }
   async run(program: string, args: string[], cwd?: string): Promise<string> {
     try {
       const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
@@ -95,6 +107,23 @@ export class Commands {
     const outside = /^\/|^[a-z]+:|(^|\/)\.\.?(\/|\?|$)/i.test(path)
     if (outside) throw new Error('GitHub calls are restricted to the configured repository')
     return path ? `repos/${this.repository}/${path}` : `repos/${this.repository}`
+  }
+  /** Validates the only account-scoped GitHub path this installation uses: the authenticated user's notifications. */
+  private accountPath(path: string): string {
+    if (!/^notifications(?:\?|$)/.test(path)) throw new Error('GitHub calls are restricted to the configured repository')
+    return path
+  }
+  /**
+   * Reads the account-level notifications endpoint with the agent CLI. The caller filters notifications to its configured
+   * repositories; every other internal GitHub call stays scoped through `api` or `pages`.
+   */
+  async notifications(path: string, ...flags: string[]): Promise<string> {
+    return this.run(this.deployment.github.cli, ['api', this.accountPath(path), ...flags])
+  }
+  /** Reads every page of the account-level notifications list, skipping and counting invalid items. */
+  async notificationPages<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]> {
+    const pages = z.array(z.array(z.unknown())).parse(JSON.parse(await this.notifications(path, '--paginate', '--slurp')))
+    return validItems(item, pages.flat(), tally)
   }
   /**
    * Runs the Feishu bot's `lark-cli` and returns the JSON `data` payload.
