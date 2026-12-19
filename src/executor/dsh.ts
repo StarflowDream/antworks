@@ -65,7 +65,7 @@ export interface ExecutorHost {
     | 'assignmentInterrupted'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
-  readonly effects: Pick<Effects, 'enqueue' | 'handle'>
+  readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'pending'>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
   readonly health: HealthEntry
   readonly machine: Pick<Machine, 'stateDir'>
@@ -200,6 +200,49 @@ export class WorkerSlots {
   }
   /** Releases `ticketId`'s starting slot once its worker session is running or the launch/wake attempt has ended. */
   free(ticketId: string): void { this.starting.delete(ticketId) }
+  /** Whether `ticketId` currently holds a synchronous startup reservation (a launch or wake is in flight). */
+  startingTicket(ticketId: string): boolean { return this.starting.has(ticketId) }
+}
+
+/** Whether one ticket still has live work or queued effects after a stop, as `DshExecutor.quiescence` reports it. */
+export interface TicketQuiescence {
+  ticket_id: string
+  /** Whether the Ticket exists in the Store. */
+  exists: boolean
+  ended: boolean
+  outcome?: string
+  /** The worker agent's host status, or `missing` when no worker Session is loaded. */
+  agent: 'idle' | 'running' | 'missing'
+  /** A background stop (kill jobs, release subagents) is still running for this ticket. */
+  stopping: boolean
+  /** A post-turn look at background work still holds the ticket. */
+  settling: boolean
+  /** A launch or wake reservation is in flight. */
+  starting: boolean
+  /** A transient-failure retry of one of its Assignments is waiting for its backoff. */
+  resuming: boolean
+  /** Launch/delivery effect rows still queued for this ticket. */
+  pending_effects: string[]
+  /** Shell jobs the worker session still owns (running or stopping), including jobs handed off to a person. */
+  jobs: { id: string; name: string }[]
+  /** Live subagents of the worker session, when its service could be asked. */
+  subagents: { id: string; activity?: string }[]
+  /** Host services that could not be asked (`jobs`, `subagents`): quiet is false while unknown. */
+  unknown: string[]
+  /** Last background-stop failure for this ticket, until a later stop succeeds. */
+  error?: string
+  quiet: boolean
+  /** Every reason this ticket is not quiescent: not_ended, agent_running, stopping_background, settling_background, starting_worker, resuming_retry, effect:<name>, job:<id>, subagent:<id>, unknown:<service>, background_stop_failed, unknown_ticket. */
+  pending: string[]
+}
+/** Truthful stop-settlement snapshot for a set of tickets; never infers quiet from `activeCount`. */
+export interface QuiescenceView {
+  checked_at: string
+  quiet: boolean
+  /** Total pending reasons across the tickets. */
+  pending: number
+  tickets: TicketQuiescence[]
+  unknown: string[]
 }
 
 /**
@@ -222,6 +265,8 @@ export class DshExecutor implements Executor {
   private readonly settling = new Map<string, AbortController>()
   /** The stops of tickets' background work that run, by ticket, which a launch or a delivery of the ticket waits for. */
   private readonly stopping = new Map<string, Promise<void>>()
+  /** The last background-stop failure per ticket, reported by quiescence until a later stop succeeds. */
+  private readonly stopErrors = new Map<string, string>()
   /** The jobs workers left to a person when they handed off, by ticket, and the collecting of their ends. */
   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
@@ -325,7 +370,7 @@ export class DshExecutor implements Executor {
           if (this.host.closing() || error instanceof Later) throw error
           const current = this.host.store.tickets.get(ticketId)
           if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id) return
-          this.host.engine.deliveryFailed(ticketId, assignment.id, String(error))
+          this.host.engine.deliveryFailed(ticketId, assignment.id, String(error), inputId)
           throw error
         }
         this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
@@ -376,11 +421,13 @@ export class DshExecutor implements Executor {
   }
   /** Stop what a ticket's worker runs in the background (see `stopBackground`). */
   private stopWork(ticketId: string, reason: string, keepInbox = false): void {
+    this.stopErrors.delete(ticketId)
     this.track(ticketId, stopBackground(this.host.context, workerSessionId(ticketId), reason, keepInbox))
   }
   /** A stop of a ticket's background work, which a launch or a delivery of the ticket waits for while it runs. */
   private track(ticketId: string, stop: Promise<void>): void {
-    const entry: Promise<void> = Promise.all([this.stopping.get(ticketId), stop.catch(() => {})]).then(() => {})
+    const failed = stop.catch((error: unknown) => { this.stopErrors.set(ticketId, error instanceof Error ? error.message : String(error)) })
+    const entry: Promise<void> = Promise.all([this.stopping.get(ticketId), failed]).then(() => {})
       .finally(() => { if (this.stopping.get(ticketId) === entry) this.stopping.delete(ticketId) })
     this.stopping.set(ticketId, entry)
     void this.background(stop)
@@ -408,6 +455,109 @@ export class DshExecutor implements Executor {
   }
   /** Number of open tickets whose worker holds a worker slot: its turn runs, or its shell jobs or subagents still run after its turn ended. */
   activeCount(): number { return this.host.store.tickets.open().filter(ticket => this.running(ticket)).length }
+  /**
+   * Read-only settlement snapshot for `ticketIds`: per ticket, whether it ended, its worker agent's host status, whether
+   * a background stop or settling look runs, any queued launch/delivery effect, running shell jobs and live subagents,
+   * and a last stop error. `quiet` is true only when the ticket ended and none of those remain and the jobs/subagents
+   * services could be asked; an unloaded worker with no pending effect is quiet. Never throws for an unknown ticket.
+   */
+  async quiescence(ticketIds: readonly string[]): Promise<QuiescenceView> {
+    const ctx = this.host.context
+    const jobsKnown = ctx.get('jobs') !== undefined
+    const subagentsKnown = ctx.get('subagents') !== undefined
+    const checked_at = now()
+    const tickets: TicketQuiescence[] = []
+    for (const ticketId of ticketIds) {
+      const ticket = this.host.store.tickets.get(ticketId)
+      const sessionId = workerSessionId(ticketId)
+      const agent = ctx.agents.get(sessionId as SessionId)
+      const agentStatus: TicketQuiescence['agent'] = !agent ? 'missing' : agent.status === 'running' ? 'running' : 'idle'
+      const pending: string[] = []
+      const unknown: string[] = []
+      if (!ticket) pending.push('unknown_ticket')
+      else {
+        if (!liveTicket(ticket)) { /* ended */ } else pending.push('not_ended')
+      }
+      if (agentStatus === 'running') pending.push('agent_running')
+      const stopping = this.stopping.has(ticketId)
+      if (stopping) pending.push('stopping_background')
+      const settling = this.settling.has(ticketId)
+      if (settling) pending.push('settling_background')
+      const starting = this.slots.startingTicket(ticketId)
+      if (starting) pending.push('starting_worker')
+      const resuming = !!ticket && [...this.resuming].some(id => ticket.assignments.some(assignment => assignment.id === id))
+      if (resuming) pending.push('resuming_retry')
+      const pending_effects: string[] = []
+      for (const assignment of ticket?.assignments ?? []) {
+        if (this.host.effects.pending('launch', assignment.id)) pending_effects.push(`launch:${assignment.id}`)
+      }
+      if (ticket && this.host.effects.pending('delivery', ticketId)) pending_effects.push('delivery')
+      for (const effect of pending_effects) pending.push(`effect:${effect}`)
+      if (!jobsKnown) unknown.push('jobs')
+      const jobs = runningJobs(ctx, sessionId)
+      for (const job of jobs) pending.push(`job:${job.id}`)
+      let subagents: { id: string; activity?: string }[] = []
+      if (!subagentsKnown) unknown.push('subagents')
+      else {
+        const listed = await this.liveDescendants(sessionId)
+        if (listed === undefined) unknown.push('subagents')
+        else { subagents = listed; for (const subagent of listed) pending.push(`subagent:${subagent.id}`) }
+      }
+      for (const service of unknown) pending.push(`unknown:${service}`)
+      const error = this.stopErrors.get(ticketId)
+      if (error !== undefined) pending.push('background_stop_failed')
+      const ended = !!ticket && !liveTicket(ticket)
+      const quiet = !!ticket && ended && pending.length === 0
+      tickets.push({ ticket_id: ticketId, exists: !!ticket, ended, ...(ticket?.ended ? { outcome: ticket.ended.outcome } : {}), agent: agentStatus,
+        stopping, settling, starting, resuming, pending_effects, jobs, subagents, unknown, ...(error !== undefined ? { error } : {}), quiet, pending })
+    }
+    return { checked_at, quiet: tickets.every(ticket => ticket.quiet), pending: tickets.reduce((count, ticket) => count + ticket.pending.length, 0),
+      tickets, unknown: [...new Set(tickets.flatMap(ticket => ticket.unknown))] }
+  }
+  /**
+   * Waits up to `timeoutMs` for every ticket in `ticketIds` to become quiescent (see `quiescence`). It wakes on
+   * pending background stops, worker turns going idle, or a short poll, and returns the final snapshot with `timedOut`
+   * true when the deadline passes or `signal` aborts first. A timeout is never reported as quiet.
+   */
+  async awaitQuiet(ticketIds: readonly string[], timeoutMs = 0, signal?: AbortSignal): Promise<QuiescenceView & { timedOut: boolean }> {
+    const deadline = Date.now() + Math.max(0, timeoutMs)
+    for (;;) {
+      const view = await this.quiescence(ticketIds)
+      if (view.quiet) return { ...view, timedOut: false }
+      const remaining = deadline - Date.now()
+      if (signal?.aborted) return { ...view, timedOut: false }
+      if (remaining <= 0) return { ...view, timedOut: true }
+      const waits: Promise<unknown>[] = []
+      for (const ticketId of ticketIds) {
+        const stopping = this.stopping.get(ticketId)
+        if (stopping) waits.push(stopping)
+        const agent = this.host.context.agents.get(workerSessionId(ticketId) as SessionId)
+        if (agent && agent.status !== 'idle') waits.push(agent.whenIdle())
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const tick = new Promise<void>(resolve => { timer = setTimeout(resolve, Math.min(remaining, 25)); timer.unref?.() })
+      try { await Promise.race([...waits, tick]) } finally { clearTimeout(timer) }
+    }
+  }
+  /** The live subagents of `sessionId`; undefined when the host service cannot answer (fail-closed). */
+  private async liveDescendants(sessionId: string): Promise<{ id: string; activity?: string }[] | undefined> {
+    const service = this.host.context.get('subagents') as {
+      listDescendants?(rootSessionId: string, signal?: AbortSignal): Promise<readonly { id: string; kind: string; activity?: string }[]>
+      listChildren?(parentSessionId: string): Promise<readonly { id: string }[]>
+    } | undefined
+    if (!service) return undefined
+    try {
+      if (typeof service.listDescendants === 'function') {
+        const rows = await service.listDescendants(sessionId)
+        return rows.filter(row => row.kind === 'child' && (row.activity === 'running' || this.host.context.agents.get(row.id as SessionId) !== undefined))
+          .map(row => ({ id: row.id, ...(row.activity !== undefined ? { activity: row.activity } : {}) }))
+      }
+      if (typeof service.listChildren === 'function') {
+        return (await service.listChildren(sessionId)).map(row => row.id).filter(id => this.host.context.agents.get(id as SessionId) !== undefined).map(id => ({ id }))
+      }
+    } catch { /* the service failed: report unknown rather than quiet */ }
+    return undefined
+  }
   /** Whether a ticket's worker holds a worker slot: its turn runs, or its shell jobs or subagents do after its turn ended. */
   private running(ticket: Ticket): boolean {
     if (!runningAssignment(ticket)) return false

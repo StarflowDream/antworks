@@ -111,10 +111,30 @@ export class Assignments extends EnginePart {
     runningAssignment(ticket)!.idleAt = this.now()
     this.repo.tickets.save(ticket)
   }
-  deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
+  deliveryFailed(ticketId: string, assignmentId: string, error: string, inputId?: string): void {
     const ticket = this.running(ticketId, assignmentId)
     if (!ticket) return
-    ticket.delivery = { error: error.slice(0, 300), at: this.now() }
+    const at = this.now()
+    ticket.delivery = { error: error.slice(0, 300), at }
+    // A failed answer Input leaves the delivery queue: the Question becomes delivery_failed (still live and answerable
+    // with a new command) and a must-wake fact lets the front window show it. Other Inputs stay queued as before.
+    const input = inputId ? ticket.inputs.find(item => item.id === inputId) : undefined
+    if (input?.kind === 'answer') {
+      ticket.undelivered = ticket.undelivered.filter(id => id !== inputId)
+      const questions = this.options.questions
+      const question = questions?.get(input.questionId)
+      if (questions && question && question.ticket_id === ticketId && (question.status === 'answered_pending_delivery' || question.status === 'delivered_to_worker')) {
+        const next: QuestionRecord = { ...question, status: 'delivery_failed' }
+        questions.save(next)
+        this.appendFact({
+          event_id: `answer:${input.id}:delivery_failed`, kind: 'answer.delivery_failed', occurred_at: at, ticket_id: ticketId,
+          question_id: question.question_id, assignment_id: assignmentId, state: 'delivery_failed', reason_code: 'delivery_failed',
+          summary: error.slice(0, 300), wake: 'must', priority: 'urgent', coalesce_key: `ticket:${ticketId}:attention`,
+          payload: { question_version: question.version, answer_input_id: input.id, error: error.slice(0, 300),
+            ...input.answerId ? { answer_id: input.answerId } : {}, ...input.commandId ? { command_id: input.commandId } : {} },
+        })
+      }
+    }
     this.repo.tickets.save(ticket)
   }
   /**

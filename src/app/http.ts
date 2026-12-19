@@ -27,7 +27,7 @@ import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
-import { stopAllOpen } from './front-controls.ts'
+import { ANSWER_MAX_CHARS, NOTE_MAX_CHARS, type TaskService, type TaskResult } from './task-service.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -38,6 +38,8 @@ export interface HttpHost {
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'>
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
+  /** The single TaskService every control route and query goes through. */
+  readonly taskService: TaskService
   readonly executor: Pick<DshExecutor, 'activeCount'>
   readonly health: Record<string, Health>
   readonly machine: Machine
@@ -67,6 +69,17 @@ export interface HttpHost {
  * Route handlers throw it when request bodies are malformed or target records are missing, and registerHttp serializes its status and message in the HTTP response.
  */
 class RouteError extends Error { constructor(readonly status: 400 | 404, message: string) { super(message) } }
+/** A TaskService refusal translated for the panel's HTTP client: stable code, message and optional current state. */
+class TaskRouteError extends Error {
+  constructor(readonly status: 400 | 404 | 409, readonly code: string, message: string, readonly current_state?: unknown) { super(message) }
+}
+/** Unwraps a TaskService result: a refusal becomes a typed HTTP error carrying its code and current state. */
+function taskOk(result: TaskResult): TaskResult {
+  if (result.ok) return result
+  const status = result.code === 'unknown_ticket' || result.code === 'unknown_command' || result.code === 'not_stop_command' ? 404
+    : result.code === 'invalid_arguments' ? 400 : 409
+  throw new TaskRouteError(status, result.code, result.message, result.current_state)
+}
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -92,6 +105,7 @@ function failure(error: unknown): [number, Record<string, unknown>] {
     return [400, { error: `Invalid settings: ${issues.map(issue => issue.path).join(', ')}`, issues }]
   }
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
+  if (error instanceof TaskRouteError) return [error.status, { error: error.message, code: error.code, ...error.current_state !== undefined ? { current_state: error.current_state } : {} }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
   if (error instanceof SettingsConflict || error instanceof PromptConflict) return [409, { error: error.message }]
@@ -202,11 +216,29 @@ function routes(runtime: HttpHost): Routes {
       return ticketList(views(runtime), state, offset, limit)
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
-    'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
-    // Keep the literal stop-all path ahead of the ticket-id routes; it stops every open ticket through the same helper as the front tool.
-    'POST tickets/stop-all': () => stopAllOpen(runtime),
-    'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
-    'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
+    // Every control route is a thin panel adapter over TaskService (actor 'panel': the click itself is the human action).
+    'POST tickets/:id/retry': async ({ params }) => { const id = ticket(params.id); return taskOk(await runtime.taskService.retry({ ticket_id: id, actor: 'panel' })) },
+    // Keep the literal stop-all path ahead of the ticket-id routes; it freezes the open snapshot and stops it through TaskService.
+    'POST tickets/stop-all': async () => taskOk(await runtime.taskService.stopAll({ actor: 'panel' })),
+    'POST tickets/:id/stop': async ({ params }) => { const id = ticket(params.id); return taskOk(await runtime.taskService.stop({ ticket_id: id, actor: 'panel' })) },
+    'POST tickets/:id/note': async ({ params, body }) => {
+      const id = ticket(params.id)
+      const parsed = z.object({ text: z.string().trim().min(1).max(NOTE_MAX_CHARS), command_id: z.string().trim().min(1).max(120).optional() }).strict().parse(await body())
+      return taskOk(await runtime.taskService.note({ ticket_id: id, text: parsed.text, actor: 'panel', ...(parsed.command_id ? { command_id: parsed.command_id } : {}) }))
+    },
+    'POST tickets/:id/answer': async ({ params, body }) => {
+      const id = ticket(params.id)
+      const parsed = z.object({ question_id: z.string().trim().min(1), revision: z.number().int().min(1), text: z.string().min(1).max(ANSWER_MAX_CHARS),
+        command_id: z.string().trim().min(1).max(120).optional() }).strict().parse(await body())
+      return taskOk(await runtime.taskService.answer({ ticket_id: id, question_id: parsed.question_id, revision: parsed.revision, text: parsed.text, actor: 'panel',
+        ...(parsed.command_id ? { command_id: parsed.command_id } : {}) }))
+    },
+    'POST executor/pause': async ({ body }) => {
+      const paused = z.object({ paused: z.boolean() }).parse(await body()).paused
+      return taskOk(await runtime.taskService.pause({ paused, actor: 'panel' }))
+    },
+    'GET commands/:id': ({ params }) => { const record = runtime.taskService.command(params.id); if (!record) throw new RouteError(404, 'Command not found'); return record },
+    'GET commands/:id/stop-status': async ({ params }) => taskOk(await runtime.taskService.stopStatus(params.id)),
     'PUT settings/:block': async ({ params, body }) => {
       const block = SettingsBlockSchema.parse(params.block)
       const known = !block.startsWith('source:') || runtime.sources.instances().some(instance => `source:${instance.id}` === block)

@@ -2,8 +2,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
-import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
+import { EvalConfigSchema, ExecutorConfigSchema, INTERNAL_SOURCE_KINDS, PolicyConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
 import type { Settings as SettingsValue, SettingsBlock, SettingsOrigin, SettingsSave } from '../policy.ts'
+import { withFrontPolicy } from '../sources/front.ts'
 import type { SourceHost } from '../sources/host.ts'
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
@@ -33,7 +34,8 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
   policy: {
     parse: (value, sources) => {
       const policy = PolicyConfigSchema.parse(value)
-      return { ...policy, sources: sources.validatePolicy(policy.sources) }
+      // The built-in front Source's Policy part is always present with its fixed owner allowed, whatever a save omits.
+      return { ...policy, sources: withFrontPolicy(sources.validatePolicy(policy.sources)) as SettingsValue['policy']['sources'] }
     },
     merge: (settings, value) => ({ ...settings, policy: value as SettingsValue['policy'] }),
   },
@@ -118,7 +120,8 @@ export class Settings {
       eval: { revision: revision('eval'), value: settings.eval },
       executor: { revision: revision('executor'), value: settings.executor },
       policy: { revision: revision('policy'), rules: rules.map(rule => ({ id: rule.id, name: rule.name, enabled: rule.enabled })),
-        allowed: Object.fromEntries(Object.entries(parts).map(([id, part]) => [id, part.allowed.length])), read: 'settings/policy' },
+        // Internal Sources (the front conversation window) are not configurable cards and do not appear as allowed counts.
+        allowed: Object.fromEntries(Object.entries(parts).filter(([id]) => !INTERNAL_SOURCE_KINDS.includes(id)).map(([id, part]) => [id, part.allowed.length])), read: 'settings/policy' },
       sources: sources.instances(settings).map(({ id, kind, enabled, installed }) =>
         ({ id, kind, enabled, installed, revision: revision(`source:${id}`), read: `settings/source:${id}` })) }
   }
@@ -199,7 +202,7 @@ export class Settings {
    * Triggers); saved in its own `'pause'` block so concurrent `executor` edits remain valid across it.
    * @returns Whether processing is now paused (`{ paused }`).
    */
-  async pause(paused: boolean, origin: SettingsOrigin): Promise<{ paused: boolean }> {
+  async pause(paused: boolean, origin: SettingsOrigin, afterSave?: () => void): Promise<{ paused: boolean }> {
     const { store, sessions } = this.host
     const old = store.settings()
     if (old.paused === paused) return { paused }
@@ -207,6 +210,8 @@ export class Settings {
       const record = { source: origin, block: 'pause' as const, policyVersion: policyVersion(old), policyChanged: false, notified: [] }
       store.saveSettings({ ...old, paused }, record)
       if (origin !== 'tool') sessions.notify(...settingsNotice('pause', ['paused']))
+      // A caller that owns audit rows (TaskService) records its command and fact in this same transaction.
+      afterSave?.()
     })
     await sessions.delivery('settings:pause')
     this.host.requestPass()

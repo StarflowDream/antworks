@@ -45,6 +45,8 @@ import { Sessions } from './sessions.ts'
 import { FrontBridge, type FrontBridgeAdapter, type FrontTarget } from './front-bridge.ts'
 import { installFrontPolicy } from './front-policy.ts'
 import { installFrontControls } from './front-controls.ts'
+import { TaskService } from './task-service.ts'
+import { frontKind, withFrontPolicy } from '../sources/front.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
@@ -115,6 +117,8 @@ export class Runtime extends Service implements SourceHost {
   readonly sessions: Sessions
   /** The only owner of front-window notices, wakes and delivery consumption tracking. */
   readonly bridge: FrontBridge
+  /** The single control/query implementation shared by the front window tools, HTTP routes and dispatcher tools. */
+  readonly taskService: TaskService
   readonly settings: Settings
   readonly executor: DshExecutor
   readonly assessor: MasterAssessor
@@ -189,6 +193,8 @@ export class Runtime extends Service implements SourceHost {
           .catch(() => { /* sync() records its failure in health. */ })
         return () => {}
       })
+      // The built-in front Source: registered for real (schema/scope/Policy part) but never listed as a configurable Source.
+      this.disposers.push(sources.register(frontKind))
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
@@ -240,10 +246,12 @@ export class Runtime extends Service implements SourceHost {
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
+      this.taskService = new TaskService({ store, engine, settings: this.settings, executor: this.executor,
+        configured: () => setup.configured(), requestPass: () => { this.passes.request() } })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
-      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
+      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources, taskService: this.taskService,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
@@ -283,14 +291,20 @@ export class Runtime extends Service implements SourceHost {
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
+    // Migration: the built-in front Source's Policy part always allows the fixed owner, even on settings saved before it existed.
+    const current = this.store.settings()
+    const policySources = withFrontPolicy(current.policy.sources as Record<string, Record<string, unknown>>)
+    if (JSON.stringify(policySources) !== JSON.stringify(current.policy.sources)) {
+      this.store.saveSettings({ ...current, policy: { ...current.policy, sources: policySources as typeof current.policy.sources } })
+    }
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
     // The human-facing conversation window keeps its locked preset (e.g. standard); narrow its tool surface at
     // runtime, both for a front Agent that already exists (plugin reload) and for one created/restored later.
     this.disposers.push(installFrontPolicy(this.ctx, this.frontSessionId))
-    // Narrow Superagent controls for the conversation window only: status, stop, stop-all and pause/resume.
+    // Narrow Superagent controls for the conversation window only, all thin adapters over the single TaskService.
     this.disposers.push(installFrontControls(this.ctx, this.frontSessionId,
-      { store: this.store, engine: this.engine, settings: this.settings, executor: this.executor }))
+      { taskService: this.taskService }))
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
@@ -311,7 +325,7 @@ export class Runtime extends Service implements SourceHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, orchestratorSessionId, frontSessionId, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, orchestratorSessionId, masterId: orchestratorSessionId,
-      frontSessionId, ...(this.frontBackWarning ? { frontBackWarning: this.frontBackWarning } : {}), ready, sourceLinks,
+      frontSessionId, ...(this.frontBackWarning ? { frontBackWarning: this.frontBackWarning } : {}), ready, sourceLinks, taskService: this.taskService,
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),

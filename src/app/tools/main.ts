@@ -13,6 +13,7 @@ import { readResource, type MainResourceHost, type ResourceHost } from '../resou
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
+import type { TaskService } from '../task-service.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 const RoutingNoteSchema = z.string().trim()
@@ -25,6 +26,8 @@ export interface MainToolsHost {
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
+  /** The single TaskService: retry, note and pause go through it like the front window's controls. */
+  readonly taskService: TaskService
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
@@ -67,7 +70,8 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
   worker_kind: { check: WorkerKindSchema, reads: ['accept'], needs: [] },
   depends_on: { check: z.array(z.string().trim().min(1)).max(10), reads: ['accept'], needs: [] },
-  acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
+  // Optional at the schema level: a front-window request has no external channel to acknowledge to (checked in `route`).
+  acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: [] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
 }
@@ -98,9 +102,11 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   if (earlier && item.kind === 'ignore') return { refused: `Decided in this call with ${earlier}, whose Decision took its batch` }
   switch (item.kind) {
     case 'accept': {
+      // A channel-less front request needs no acknowledgement; every external Source keeps requiring one.
+      if (!item.acknowledgement && host.store.triggers.get(item.trigger_id)?.source !== 'front') return { refused: 'accept needs acknowledgement' }
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note,
+        ...(item.acknowledgement ? { acknowledgement: item.acknowledgement } : {}), name: item.worktree_name!, ...note,
         ...(item.worker_kind === 'engineer' || item.worker_kind === 'research' ? { workerKind: item.worker_kind } : {}),
         ...(item.depends_on?.length ? { dependsOn: item.depends_on } : {}) })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
@@ -169,7 +175,11 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       name: 'orchestrator_ticket_retry',
       description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',
       schema: z.object({ ticket_id: z.string() }).strict(),
-      execute: async args => routed(host, { reason: 'Started a new assignment', ticketId: host.engine.retryTicket(args.ticket_id).id }),
+      execute: async args => {
+        const result = await host.taskService.retry({ ticket_id: args.ticket_id, actor: 'orchestrator' })
+        if (!result.ok) throw new Error(result.message)
+        return routed(host, { reason: 'Started a new assignment', ticketId: String(result.ticket_id) })
+      },
     }),
     tool({
       name: 'orchestrator_ticket_request_status',
@@ -188,7 +198,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         text: z.string().trim().min(1).refine(text => wordCount(text) <= IM_WORDS, `At most ${IM_WORDS} words`),
       }).strict(),
       execute: async args => {
-        host.engine.note(args.ticket_id, args.text)
+        const result = await host.taskService.note({ ticket_id: args.ticket_id, text: args.text, actor: 'orchestrator' })
+        if (!result.ok) throw new Error(result.message)
         return routed(host, { reason: 'Noted for the worker', ticketId: args.ticket_id })
       },
     }),
@@ -240,6 +251,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       execute: async args => {
         const reply = host.engine.reply({ purpose: args.purpose, text: args.text, ...(args.trigger_id ? { triggerId: args.trigger_id } : {}),
           ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}) })
+        // A channel-less front ticket has nothing external to reply to: a structured no-op, never an error.
+        if (reply.noChannel) return { frontNoReply: true, purpose: args.purpose, status: reply.status }
         await host.sendReplies()
         return { status: host.store.replyStatus(reply.id) ?? reply.status }
       },
@@ -263,7 +276,12 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       }).strict()
         .refine(args => (args.block === 'source') === (args.source !== undefined), 'source names the Source instance, with block source only'),
       execute: async args => {
-        if (args.block === 'pause') return host.settings.pause(z.object({ paused: z.boolean() }).parse(args.value).paused, 'tool')
+        if (args.block === 'pause') {
+          const paused = z.object({ paused: z.boolean() }).parse(args.value).paused
+          const result = await host.taskService.pause({ paused, actor: 'orchestrator', origin: 'tool' })
+          if (!result.ok) throw new Error(result.message)
+          return { paused: Boolean(result.paused) }
+        }
         // Strip context_delivery since the main Session initiated the save itself.
         const { context_delivery: _delivery, ...saved } = await host.settings.save(args.block === 'source' ? `source:${args.source!}` : args.block,
           args.value, args.revision, 'tool')

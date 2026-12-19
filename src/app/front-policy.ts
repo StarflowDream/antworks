@@ -18,7 +18,7 @@ export const FRONT_ALLOWED_TOOLS: readonly string[] = [
   'cua_run_code',
   'subagent', 'subagent_fork', 'list_agents', 'list_subagent_models', 'send_message', 'wait_agent', 'ask_user_question', 'present',
   'get_goal', 'update_goal', 'create_goal', 'timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply', 'context_compact',
-  'superagent_status', 'superagent_stop', 'superagent_stop_all', 'superagent_pause', 'superagent_answer',
+  'superagent_submit', 'superagent_status', 'superagent_inbox', 'superagent_stop', 'superagent_stop_all', 'superagent_pause', 'superagent_answer', 'superagent_retry',
   'memory_project', 'memory_search', 'memory_read', 'memory_remember', 'memory_update', 'memory_archive', 'memory_feedback',
   'web_search', 'web_fetch', 'github_search', 'github_get', 'history_list', 'history_read', 'history_search',
   'bili_status', 'bili_config', 'bili_search', 'bili_comments', 'bili_subtitle', 'bili_frames', 'bili_cover', 'bili_whoami',

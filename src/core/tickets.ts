@@ -257,7 +257,10 @@ export class Tickets extends EnginePart {
     if (questions) {
       const found = questions.get(request.questionId)
       if (!found || found.ticket_id !== ticket.id) throw new AnswerError('questionNotFound', `Question ${request.questionId} was not found for ticket ${ticket.id}`)
-      if (found.status !== 'open') throw new AnswerError('questionNotOpen', `Question ${request.questionId} is ${found.status}, not open`, found)
+      // A question whose answer delivery failed stays live and answerable again with a new command (design §3.2).
+      if (found.status !== 'open' && found.status !== 'delivery_failed') {
+        throw new AnswerError('questionNotOpen', `Question ${request.questionId} is ${found.status}, not open`, found)
+      }
       if (found.version !== request.version) throw new AnswerError('versionMismatch', `Question ${request.questionId} version ${found.version} does not match ${request.version}`, found)
       question = found
     } else {
@@ -270,7 +273,8 @@ export class Tickets extends EnginePart {
     const answerId = request.commandId ?? key('answer', ticket.id, question.question_id, at)
     const input: Extract<TicketInput, { kind: 'answer' }> = { id: key('input', ticket.id, 'answer', answerId), kind: 'answer',
       questionId: question.question_id, answerId, ...request.commandId ? { commandId: request.commandId } : {}, text: request.text, at }
-    const answered: QuestionRecord = { ...question, status: 'answered_pending_delivery', answered_at: at, answer_input_id: input.id }
+    const { delivered_at: _deliveredAt, read_at: _readAt, ...base } = question
+    const answered: QuestionRecord = { ...base, status: 'answered_pending_delivery', answered_at: at, answer_input_id: input.id }
     if (questions) questions.save(answered)
     this.appendFact({
       event_id: `answer:${input.id}:accepted`, kind: 'answer.accepted', occurred_at: at, ticket_id: ticket.id, question_id: question.question_id,

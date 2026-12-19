@@ -14,8 +14,11 @@ import { EnginePart } from './part.ts'
 export type ReplyRequest =
   | { purpose: 'acknowledgement'; ticketId: string; triggerId: string; text: string }
   | { purpose: 'answer' | 'result' | 'attention'; ticketId?: string; triggerId?: string; question?: string; text: string }
-/** A queued message: its id, whether it went out, and whether an earlier request had queued it already. */
-export interface Reply { id: string; status: ReplyStatus; reused: boolean }
+/**
+ * A queued message: its id, whether it went out, and whether an earlier request had queued it already.
+ * `noChannel` marks a structured no-op for a front-origin ticket (no external Channel): nothing was queued or sent.
+ */
+export interface Reply { id: string; status: ReplyStatus; reused: boolean; noChannel?: true }
 
 /**
  * Replies writes the Engine's messages to Channels through the Outbox port: an acknowledgement, the answer to a person's
@@ -52,7 +55,14 @@ export class Replies extends EnginePart {
     if (!trigger) throw new UserError('unknownTrigger')
     // Context-only threads are read-only and cannot receive acknowledgements.
     if (!this.reaches(ticket, trigger, false)) throw new UserError('notReached')
-    if (!trigger.channel) throw new UserError('ackNoChannel')
+    if (!trigger.channel) {
+      // A front-origin ticket has no external Channel: acknowledging it is a silent no-op, never a channel error.
+      if (this.source(ticket)?.source === 'front') {
+        this.takeUp(ticket.id, trigger.id)
+        return { id: key('ack', trigger.id), status: 'dropped', reused: false, noChannel: true }
+      }
+      throw new UserError('ackNoChannel')
+    }
     const id = key('ack', trigger.id)
     const existing = this.options.outbox.status(id)
     if (!existing && !trigger.human) throw new UserError('ackNotPerson')
@@ -82,7 +92,13 @@ export class Replies extends EnginePart {
     if (request.purpose === 'answer' && !ready && !existing) throw new UserError('noAnswer')
     const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined
     const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined)
-    if (!channel) throw new UserError('noChannel')
+    if (!channel) {
+      // Front-origin tickets and front Triggers carry no Channel: a reply is a structured no-op (frontNoReply), not an error.
+      if ((ticket !== undefined && this.source(ticket)?.source === 'front') || trigger?.source === 'front' || asker?.source === 'front') {
+        return { id, status: 'dropped', reused: existing !== undefined, noChannel: true }
+      }
+      throw new UserError('noChannel')
+    }
     this.options.outbox.send({ id, channel, text: request.text, kind: 'reply', ...ticket ? { ticketId: ticket.id } : {} })
     if (request.purpose === 'answer' && ticket && trigger && ticket.answers?.includes(trigger.id)) {
       ticket.answers = ticket.answers.filter(item => item !== trigger.id)

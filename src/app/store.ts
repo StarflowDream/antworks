@@ -2,7 +2,7 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { key, threadKey, type ChannelRef, type Decision, type FlowRepository, type OutboundMessage, type QuestionRepository, type ReplyStatus,
+import { key, threadKey, type ChannelRef, type CommandRecord, type Decision, type FlowRepository, type OutboundMessage, type QuestionRepository, type ReplyStatus,
   type Repositories, type Thread, type ThreadFact, type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { KV, type Family, type Key } from '../kv.ts'
 import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
@@ -63,6 +63,23 @@ export class Store implements Repositories {
   readonly questions: QuestionRepository
   /** FrontBridge-owned notice, wake and cursor rows; written by FrontBridge only. */
   readonly bridge: FlowBridgeRepository
+  /**
+   * Audit and idempotency records of control commands (`command` table). Only TaskService writes these rows; the stored
+   * JSON value is the full `CommandRecord` (decision, snapshot, status, result, timestamps).
+   */
+  readonly commands = {
+    get: (id: string): CommandRecord | undefined => { const row = this.db.prepare('SELECT value FROM command WHERE command_id=?').get(id); return row ? JSON.parse(String(row.value)) as CommandRecord : undefined },
+    save: (record: CommandRecord): void => {
+      this.db.prepare(`INSERT INTO command (command_id, tool, actor, ticket_id, question_id, status, created_at, value) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(command_id) DO UPDATE SET tool=excluded.tool, actor=excluded.actor, ticket_id=excluded.ticket_id, question_id=excluded.question_id,
+          status=excluded.status, created_at=excluded.created_at, value=excluded.value`)
+        .run(record.command_id, record.tool, record.actor, record.ticket_id ?? null, record.question_id ?? null, record.status, record.created_at, JSON.stringify(record))
+    },
+    /** Newest first. */
+    list: (limit = 50): CommandRecord[] => this.values<CommandRecord>('SELECT value FROM command ORDER BY created_at DESC, rowid DESC LIMIT ?', limit),
+    /** Oldest first. */
+    byTicket: (ticketId: string): CommandRecord[] => this.values<CommandRecord>('SELECT value FROM command WHERE ticket_id = ? ORDER BY rowid ASC', ticketId),
+  }
   /**
    * Opens or creates the SQLite database at `path`, migrating schema 10 (through 11) and schema 11 to schema 12 in a
    * single transaction, and creating the local flow tables when absent.

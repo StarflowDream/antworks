@@ -104,6 +104,56 @@ type NoticeLiveness =
   | { live: true; ticket: Ticket; question?: undefined; report?: { state: string; summary: string; at: string } }
   | { live: false; nextState: NoticeState; reason: string }
 
+/**
+ * Revalidates a notice pointer against the current domain truth (the Store's Ticket and Question rows, never the
+ * notice). Shared with TaskService.inbox so the inbox's `live` verdict and the Bridge's delivery check are the same
+ * rule. Returns the current ticket/question/report when live, or the next notice state and the reason when stale.
+ */
+export function noticeLiveness(store: Pick<Store, 'tickets' | 'questions'>, notice: NoticeRecord): NoticeLiveness {
+  const ticket = notice.ticket_id ? store.tickets.get(notice.ticket_id) : undefined
+  if (!ticket) return { live: false, nextState: 'cancelled', reason: 'unknown_ticket' }
+  if (notice.topic_kind === 'attention') {
+    const questionId = notice.question_id ?? textOf(notice.payload.question_id)
+    const question = questionId ? store.questions.get(questionId) : undefined
+    if (!question) return { live: false, nextState: liveTicket(ticket) ? 'superseded' : 'resolved', reason: 'question_missing' }
+    if (question.ticket_id !== ticket.id) return { live: false, nextState: 'superseded', reason: 'question_ticket_mismatch' }
+    const expectedVersion = numberValue(notice.payload.question_version)
+    if (expectedVersion !== undefined && question.version !== expectedVersion) return { live: false, nextState: 'superseded', reason: 'question_version_changed' }
+    if (!liveTicket(ticket)) {
+      return { live: false, nextState: isTerminalQuestionStatus(question.status) ? question.status : 'resolved', reason: 'ticket_ended' }
+    }
+    if (question.status === 'open' || question.status === 'delivery_failed') return { live: true, ticket, question }
+    if (isTerminalQuestionStatus(question.status)) return { live: false, nextState: question.status, reason: `question_${question.status}` }
+    return { live: false, nextState: 'resolved', reason: `question_${question.status}` }
+  }
+  const payload = notice.payload
+  const kind = textOf(payload.kind) ?? ''
+  const terminal = TERMINAL_FACT.has(kind)
+  if (ticket.ended) {
+    const expectedKind = TERMINAL_KIND_BY_OUTCOME[ticket.ended.outcome]
+    const outcome = textOf(payload.outcome)
+    const state = textOf(payload.state)
+    const endedAt = textOf(payload.ended_at)
+    if (terminal && kind === expectedKind && outcome === ticket.ended.outcome && state === ticket.ended.outcome && endedAt === ticket.ended.at) {
+      const report = latestAssignment(ticket)?.report
+      return { live: true, ticket, ...report ? { report } : {} }
+    }
+    return { live: false, nextState: 'superseded', reason: terminal ? 'ticket_ended_differently' : 'ticket_ended' }
+  }
+  if (terminal) return { live: false, nextState: 'superseded', reason: 'ticket_reopened' }
+  const latest = ticket.assignments.at(-1)
+  const payloadAssignment = textOf(payload.assignment_id)
+  if (!latest || (payloadAssignment && latest.id !== payloadAssignment)) return { live: false, nextState: 'superseded', reason: 'assignment_changed' }
+  const report = latest.report
+  const state = textOf(payload.state)
+  const expectedState = REPORT_STATE_BY_KIND[kind]
+  const reportAt = textOf(payload.report_at)
+  if (!report || !expectedState || report.state !== state || report.state !== expectedState || report.at !== reportAt) {
+    return { live: false, nextState: 'superseded', reason: 'report_changed' }
+  }
+  return { live: true, ticket, report }
+}
+
 const byCreated = (a: WakeRecord, b: WakeRecord): number => a.created_at.localeCompare(b.created_at) || a.wake_id.localeCompare(b.wake_id)
 const rank = (priority: FlowFactPriority): number => PRIORITY_RANK[priority] ?? 2
 const textOf = (value: unknown): string | undefined => typeof value === 'string' && value ? value : undefined
@@ -558,49 +608,7 @@ export class FrontBridge {
   // Domain revalidation (the Store Ticket/Question is the only truth; notices are pointers)
 
   private validateNotice(notice: NoticeRecord): NoticeLiveness {
-    const store = this.store
-    const ticket = notice.ticket_id ? store.tickets.get(notice.ticket_id) : undefined
-    if (!ticket) return { live: false, nextState: 'cancelled', reason: 'unknown_ticket' }
-    if (notice.topic_kind === 'attention') {
-      const questionId = notice.question_id ?? textOf(notice.payload.question_id)
-      const question = questionId ? store.questions.get(questionId) : undefined
-      if (!question) return { live: false, nextState: liveTicket(ticket) ? 'superseded' : 'resolved', reason: 'question_missing' }
-      if (question.ticket_id !== ticket.id) return { live: false, nextState: 'superseded', reason: 'question_ticket_mismatch' }
-      const expectedVersion = numberValue(notice.payload.question_version)
-      if (expectedVersion !== undefined && question.version !== expectedVersion) return { live: false, nextState: 'superseded', reason: 'question_version_changed' }
-      if (!liveTicket(ticket)) {
-        return { live: false, nextState: isTerminalQuestionStatus(question.status) ? question.status : 'resolved', reason: 'ticket_ended' }
-      }
-      if (question.status === 'open' || question.status === 'delivery_failed') return { live: true, ticket, question }
-      if (isTerminalQuestionStatus(question.status)) return { live: false, nextState: question.status, reason: `question_${question.status}` }
-      return { live: false, nextState: 'resolved', reason: `question_${question.status}` }
-    }
-    const payload = notice.payload
-    const kind = textOf(payload.kind) ?? ''
-    const terminal = TERMINAL_FACT.has(kind)
-    if (ticket.ended) {
-      const expectedKind = TERMINAL_KIND_BY_OUTCOME[ticket.ended.outcome]
-      const outcome = textOf(payload.outcome)
-      const state = textOf(payload.state)
-      const endedAt = textOf(payload.ended_at)
-      if (terminal && kind === expectedKind && outcome === ticket.ended.outcome && state === ticket.ended.outcome && endedAt === ticket.ended.at) {
-        const report = latestAssignment(ticket)?.report
-        return { live: true, ticket, ...report ? { report } : {} }
-      }
-      return { live: false, nextState: 'superseded', reason: terminal ? 'ticket_ended_differently' : 'ticket_ended' }
-    }
-    if (terminal) return { live: false, nextState: 'superseded', reason: 'ticket_reopened' }
-    const latest = ticket.assignments.at(-1)
-    const payloadAssignment = textOf(payload.assignment_id)
-    if (!latest || (payloadAssignment && latest.id !== payloadAssignment)) return { live: false, nextState: 'superseded', reason: 'assignment_changed' }
-    const report = latest.report
-    const state = textOf(payload.state)
-    const expectedState = REPORT_STATE_BY_KIND[kind]
-    const reportAt = textOf(payload.report_at)
-    if (!report || !expectedState || report.state !== state || report.state !== expectedState || report.at !== reportAt) {
-      return { live: false, nextState: 'superseded', reason: 'report_changed' }
-    }
-    return { live: true, ticket, report }
+    return noticeLiveness(this.store, notice)
   }
 
   private invalidateNotice(notice: NoticeRecord, nextState: NoticeState, reason: string, now: string): NoticeRecord {
@@ -677,7 +685,7 @@ export class FrontBridge {
           } else {
             lines.push(`  需要答复：${preview(questionText)}（question_id=${qid}, version=${qversion}）`)
             lines.push(`  指针：notice_id=${notice.notice_id} revision=${notice.revision} topic=attention ticket_id=${ticketId} question_id=${qid}`)
-            lines.push('  提示：调用 superagent_status 确认该问题仍待答复；答复时按当前 superagent_answer 工具的 schema 调用（旧坐标可能已失效）；当前工具不支持的来源请在原渠道回答。')
+            lines.push('  提示：调用 superagent_status 确认该问题仍待答复；答复时按当前 superagent_answer 工具的 schema 调用（旧坐标可能已失效）；任何来源的问题都可以在前台回答。')
           }
           continue
         }

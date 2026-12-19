@@ -179,6 +179,12 @@
 - **后续阶段（DESIGN §6/§7，仅登记目标不当作已有）**：`src/local/{flow,task,front,roles,sources,compat}/…`、`src/local/index.ts`（P2/P3/P4 迁出目标）、`local-skills/`（P4a 才创建，当前**不存在**）、`prompts/local/`、`tests/local/`。P1 只要求脚手架先就位，后续迁出后每项都要回写本表归属与删除旧行。
 - **未纳入 v1 部署清单的现有本地文件**：`locale/`、`skills/`、`LICENSE`、`README.md` 等不随 `scripts/deploy-local.mjs` 同步（见 §5 脚本限制）；它们是官方/已安装静态文件，不是本地 diff，除非后续明确列入 DESIGN §6 的完整 manifest。
 
+### 4.3 P3 TaskService 落地（工作树未提交；交付 commit 时按 `git diff --name-status` 重新计数）
+
+- **新增本地文件（L）**：`src/app/task-service.ts`（唯一 Control/Query：view/inbox/stopStatus、submit/stop/stopAll/pause/answer/retry/note、command 审计与幂等）、`src/app/front-confirm.ts`（`ctx.userQuestions.ask(intent:'approval')` 确认 + 严格答案校验 + 每 front agent 单飞）、`src/sources/front.ts`（内部 `front` SourceKind、固定 owner、per-request owner thread、`withFrontPolicy`）、`tests/task-service.spec.ts`、`tests/front-confirm.spec.ts`；`tests/front-controls.spec.ts` 改为 8 工具与审批契约。均为 L/T，目标在 P5 迁往 `src/local/`。
+- **官方核心 patch（U，保留/重放）**：`src/core/tickets.ts`（answerQuestion 接受 delivery_failed 重答、清旧 delivered/read；P1 的 answer input/清题规则已在）、`src/core/assignments.ts`（deliveryFailed 携带 inputId，answer 投递失败 → Question `delivery_failed` + must `answer.delivery_failed` fact）、`src/core/engine.ts`（deliveryFailed inputId）、`src/core/replies.ts`（front 无 Channel 的 ack/answer/attention 为 `noChannel` 结构化 no-op，不抛 `ackNoChannel/noChannel`）、`src/executor/dsh.ts`（WorkerSlots.startingTicket；`quiescence(ticketIds)`/`awaitQuiet(ticketIds,timeoutMs)` 公开门面；停止失败不吞为静默）、`src/app/front-bridge.ts`（导出 `noticeLiveness` 供 inbox 复用，pump/protocol 未改）、`src/app/settings.ts`（保存 policy 时保留内置 front 允许项、allowed 计数隐藏内部源、`pause(..., afterSave)` 同事务写 pause.changed/command）、`src/app/http.ts`+`src/app/api.ts`（控制路由全部 TaskService 薄适配；新增 note/answer/commands 状态路由）、`src/app/runtime.ts`（注册 frontKind、迁移 front Policy、构造 TaskService 并注入三处适配）、`src/app/tools/main.ts`（调度窗 retry/note/pause 也经 TaskService；front accept 免 acknowledgement，front reply → `{frontNoReply:true}`）、`src/policy.ts`（`INTERNAL_SOURCE_KINDS`；`anyoneAllowed` 忽略内部 front）、`src/sources/kind.ts`+`registry.ts`（`internal` SourceKind 不出现在可配置实例列表）、`prompts/dispatch.md`（front 源不回复外部；为保 model-surface 预算压缩了同文件一处重复措辞）。
+- **P3 未做（不冒充）**：S2/S4/S5/S6 的真机/真实宿主验证仍由 lead 在部署后执行（本阶段只做临时库单测）；`Ticket.version` 字段仍未加入（retry 的 `expected_version` 暂以 `assignments.length` 即尝试次数为乐观版本）；`superagent_note` 未列为第 9 个前台工具（按设计 8 工具，note 经 HTTP/面板与调度窗工具）；P4b 的只读 transcript 查看器不在本阶段。
+
 ---
 
 ## 5. 对账、升级与本次部署脚手架

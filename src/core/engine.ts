@@ -204,9 +204,13 @@ export class Engine {
   turnEnded(ticketId: string, assignmentId: string): void {
     this.repo.atomic(() => { this.assignments.turnEnded(ticketId, assignmentId) })
   }
-  /** The Executor's fact that delivering Inputs to the Assignment that runs the ticket failed; the ticket shows it until a delivery succeeds. */
-  deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
-    this.repo.atomic(() => { this.assignments.deliveryFailed(ticketId, assignmentId, error) })
+  /**
+   * The Executor's fact that delivering Inputs to the Assignment that runs the ticket failed; the ticket shows it until a
+   * delivery succeeds. When `inputId` is an answer Input, its Question becomes `delivery_failed` and an
+   * `answer.delivery_failed` fact is appended in the same transaction.
+   */
+  deliveryFailed(ticketId: string, assignmentId: string, error: string, inputId?: string): void {
+    this.repo.atomic(() => { this.assignments.deliveryFailed(ticketId, assignmentId, error, inputId) })
   }
   /**
    * A worker's request, through its Executor, to mark a Thread attached to its ticket unrelated, for `reason`: only that

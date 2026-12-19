@@ -112,6 +112,8 @@ export type SettingsSave = SettingsBlock | 'pause'
 export type SettingsOrigin = 'panel' | 'tool' | 'sync'
 
 export const POLICY_REVISION = 'mandate-v3'
+/** Built-in internal Sources whose Policy part is always present but is not an operator-configurable external Source. */
+export const INTERNAL_SOURCE_KINDS: readonly string[] = ['front']
 /**
  * Compute a version hash for settings that affect work authorization.
  * Changes to models, concurrency, pause state, or polling intervals do not invalidate existing decisions.
@@ -136,7 +138,8 @@ export function listedBot(settings: Settings, actor: ActorRef): z.infer<typeof A
   const bots = z.array(AllowedSchema).catch([]).parse(settings.policy.sources[actor.source]?.bots ?? [])
   return bots.find(entry => sameName(entry.id, actor.id))
 }
-export const anyoneAllowed = (settings: Settings): boolean => Object.values(settings.policy.sources).some(part => part.allowed.length > 0)
+export const anyoneAllowed = (settings: Settings): boolean => Object.entries(settings.policy.sources)
+  .some(([id, part]) => !INTERNAL_SOURCE_KINDS.includes(id) && part.allowed.length > 0)
 const senderName = (entry: z.infer<typeof AllowedSchema>): string => entry.name || entry.id
 
 /** Check whether a thread has tickets of its own (excluding context-only subscriptions). */

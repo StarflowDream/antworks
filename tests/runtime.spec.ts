@@ -1253,7 +1253,9 @@ it('runs a GitHub-only deployment: the GitHub part of the Policy decides alone, 
   await next.settings.save('policy', { ...policy, sources: {} }, next.store.blockRevision('policy'), 'panel')
   expect(problems()).toContainEqual({ kind: 'no-allowed' })
   await next.settings.save('policy', { ...policy, sources: { github: { allowed: [{ id: 'bob' }] } } }, next.store.blockRevision('policy'), 'panel')
-  expect(next.store.settings().policy.sources).toEqual({ github: { allowed: [{ id: 'bob' }], admission: {} } })
+  // The built-in front Source keeps its fixed owner allow rule even when a Policy save omits it.
+  expect(next.store.settings().policy.sources).toEqual({ front: { allowed: [{ id: 'owner', name: 'Owner' }], admission: {} },
+    github: { allowed: [{ id: 'bob' }], admission: {} } })
   expect(problems()).not.toContainEqual({ kind: 'no-allowed' })
   await expect(next.settings.save('policy', { ...next.store.settings().policy, sources: { github: { allowed: [{ name: 'Nobody' }] } } }, next.store.blockRevision('policy'), 'panel')).rejects.toThrow()
   await expect(next.settings.sync('feishu')).rejects.toThrow('nothing to sync from')

@@ -86,6 +86,8 @@ export interface TriggerContext {
 export interface SourceKind<C extends Record<string, unknown> = Record<string, unknown>> {
   /** Stable ID; a default instance with the same ID exists when none is stored. */
   kind: string
+  /** True for a built-in internal Source (the front conversation window): registered and usable by the Engine, but never listed as a configurable external Source. */
+  internal?: true
   title: Localized
   description: Localized
   /** Read-only status facts derived from `deployment` (undefined while waiting for setup), keyed by field key. */

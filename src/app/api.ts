@@ -8,7 +8,8 @@ import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
-import type { StopAllResult } from './front-controls.ts'
+import type { CommandRecord } from '../core/index.ts'
+import type { TaskResult } from './task-service.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -33,10 +34,14 @@ export interface Api {
   'POST decisions/:id/dismiss': { response: { dismissed: true } }
   'GET tickets': { query?: Paged & { state?: TicketFilter }; response: TicketListView }
   'GET tickets/:id': { response: TicketPageView }
-  'POST tickets/:id/retry': { response: { retried: true } }
-  'POST tickets/stop-all': { response: StopAllResult }
-  'POST tickets/:id/stop': { response: { stopped: true } }
-  'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
+  'POST tickets/:id/retry': { response: TaskResult }
+  'POST tickets/stop-all': { response: TaskResult }
+  'POST tickets/:id/stop': { response: TaskResult }
+  'POST tickets/:id/note': { body: { text: string; command_id?: string }; response: TaskResult }
+  'POST tickets/:id/answer': { body: { question_id: string; revision: number; text: string; command_id?: string }; response: TaskResult }
+  'POST executor/pause': { body: { paused: boolean }; response: TaskResult }
+  'GET commands/:id': { response: CommandRecord }
+  'GET commands/:id/stop-status': { response: TaskResult }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
   'GET policy/history': { response: HistoryView }
   'POST policy-sync/:id': { response: { policy: unknown } }

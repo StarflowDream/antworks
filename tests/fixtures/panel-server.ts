@@ -331,24 +331,30 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST tickets/:id/retry': { answer: ({ params }) => {
     const ticket = ticketOf(params.id)
     if (!ticket) return refuse(404, 'Ticket not found')
-    return ticket.actions.retry ? { retried: true } : refuse(400, 'Only an open ticket can be retried, and only when its worker last reported failed or blocked and no person has sent a message since, or when delivering an Input to its worker failed',
+    return ticket.actions.retry ? { ok: true, retried: true } : refuse(400, 'Only an open ticket can be retried, and only when its worker last reported failed or blocked and no person has sent a message since, or when delivering an Input to its worker failed',
       { code: 'notRetryable', values: {} })
   } },
   'POST tickets/:id/stop': { answer: ({ params }) => {
     if (!ticketOf(params.id)) return refuse(404, 'Ticket not found')
     server.tickets.open = []; server.person = server.person.filter(ticket => ticket.id !== params.id)
-    return { stopped: true }
+    return { ok: true, stopped: true }
   } },
+  'POST tickets/:id/note': { body: true, answer: ({ params, body }) => ticketOf(params.id)
+    ? { ok: true, command_id: 'cmd-note', ticket_id: params.id, noted: true, text: body.text } : refuse(404, 'Ticket not found') },
+  'POST tickets/:id/answer': { body: true, answer: ({ params, body }) => ticketOf(params.id)
+    ? { ok: true, command_id: body.command_id ?? 'cmd-answer', answered: true, ticket_id: params.id, question_id: body.question_id, revision: body.revision } : refuse(404, 'Ticket not found') },
+  'GET commands/:id': { answer: () => refuse(404, 'Command not found') },
+  'GET commands/:id/stop-status': { answer: () => refuse(404, 'Unknown command') },
   'POST tickets/stop-all': { answer: () => {
     const open = [...server.tickets.open, ...server.person]
     server.tickets.open = []; server.person = []
     const results = open.map(ticket => ({ ticket_id: ticket.id, title: ticket.title, stopped: true, outcome: 'stopped' }))
-    return { total: results.length, stopped: results.length, failed: 0, results }
+    return { ok: true, total: results.length, stopped: results.length, failed: 0, results }
   } },
   'POST executor/pause': { body: true, answer: ({ body }) => {
     server.settings = { ...server.settings, paused: body.paused }
     server.revisions.pause = (server.revisions.pause ?? 0) + 1
-    return { paused: body.paused }
+    return { ok: true, paused: body.paused }
   } },
   'PUT settings/:block': { body: true, answer: ({ params: { block }, body }) => {
     const source = block.startsWith('source:') ? KINDS.find(kind => `source:${kind.kind}` === block) : undefined
