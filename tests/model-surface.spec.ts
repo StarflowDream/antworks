@@ -42,7 +42,8 @@ interface Skill { name: string; description: string; content: string }
  * router's read/read_image or a worker's shell) are outside this number and are verified from a real request header.
  * Lower this limit when shrinking model-facing text; raise it only intentionally.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 61_500, worker: 42_000 }
+// worker +1_500 (2026-12-20): the worker's local todo_write tool (host rc.4 dsh-tool-todo never registers in the preset).
+const BUDGET: Record<Role, number> = { orchestrator: 61_500, worker: 43_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'
@@ -355,7 +356,7 @@ function failures(): Map<string, string> {
 it('collects both roles\' tools, prompts, skills and inputs', () => {
   expect([...toolsOf('worker').keys()].sort()).toEqual(['orchestrator_ack', 'orchestrator_read', 'orchestrator_report',
     'orchestrator_thread_follow',
-    'orchestrator_thread_unrelated', 'orchestrator_trigger_handback'])
+    'orchestrator_thread_unrelated', 'orchestrator_trigger_handback', 'todo_write'])
   expect([...toolsOf('orchestrator').keys()]).toEqual(expect.arrayContaining(['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply']))
   // The one routing tool takes the place of four.
   for (const name of ['orchestrator_ticket_accept', 'orchestrator_ticket_attach', 'orchestrator_ticket_stop', 'orchestrator_trigger_ignore']) {

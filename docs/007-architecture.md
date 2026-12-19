@@ -366,7 +366,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
 | `src/app/tools/main.ts` | The main Session's tools |
-| `src/app/tools/executor.ts` | An Executor Session's tools |
+| `src/app/tools/executor.ts` | An Executor Session's tools (plus the worker's local `todo_write`) |
+| `src/app/tools/todo.ts` | The worker's local `todo_write`: schema, trim/duplicate checks, state counts and the `todo/write` session event (rc.4's host `dsh-tool-todo` never registers inside the worker preset) |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
@@ -434,6 +435,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Test | Covers |
 | --- | --- |
+| `tests/local/todo-write-tool.spec.ts` | Worker `todo_write` tool: trims content, rejects blanks/duplicates, counts states and appends `todo/write` to the agent session |
 | `tests/local/p4a-roles-skills.spec.ts` | P4a contract: pinned `dsh-doc` manifest (44 files/126,179 bytes/version/tree hash), source/app vs deployed-lib root resolution, worker-only catalogue/list/get allowlist (forged/extra/`dsh-upgrade-plugin` excluded, research zero, front untouched), fail-closed on missing/modified/extra file or unapproved directory/manifest attempt, role matrix and CUA policy, engineer `includeDefaultRoots:false` + deploy-relative `customSkillDirs`, research/router no skill modules, explicit `tool-todo.reminder.enabled:false` for the rc.4 todo_write regression |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/flow-domain.spec.ts` | The P1b flow layer on a real Store: `task.*` facts and Questions written in the same transaction as reports, retries and ends, answer inputs delivered and read, atomic rollback when a fact cannot be appended, and the Runtime passing its Store flow and Question repositories to the Engine and Executor |

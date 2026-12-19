@@ -214,7 +214,7 @@ export class Runtime extends Service implements SourceHost {
         closing: () => this.closing(), environment,
         skillPolicy: this.skillPolicy,
         workerEnvironment: () => setup.workerEnvironment, bindWorkerEnvironment: agent => setup.bindWorkerEnvironment(agent),
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket, agent) : mainTools(this.toolHost, agent) })
       this.bridge = new FrontBridge({
         store, adapter: frontBridgeAdapter(ctx, sessions, this.frontSessionId),
         health: board.claim('front', { state: 'ready', detail: 'Nothing waiting', at: now() }),
