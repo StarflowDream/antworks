@@ -33,9 +33,9 @@
 | 飞书路径不回归 | ◐ | feishu source 单测（`sources.spec.ts` 71 例）过；**未做真机外部飞书消息回归** |
 | GitHub 三仓 issue/PR 端到端 | ✗ 暂缓 | allowed 仅 `StarflowDream`＝agent 自己（Source 跳过自己）；三仓 open issue/PR＝0；主人 14:2x 指示「第二个账号暂时用不上，先不测」（STATUS §29） |
 | B 站 M3 其余真机盲区 | ✗ 待真实消息 | 阿箸Azure 私信、普通用户私信（礼貌回复/不执行命令）、评论 Policy、风险命令先向主人确认一次——均需真实对应账号来信/评论，live 无人可造 |
-| Watchdog v2 | ◐ 代码/测试完成，真机见 STATUS §44 | 已加 progress-stalled（仅 running + 无 parked report/无 attention/无 undelivered + agent idle 且无 job/subagent/pending effect + 超过 progressStaleMs）、repeated-failure（failureWindowMs 内 ≥failureThreshold 次 failed 且最新仍 failed）、question-reminder（Question 仍 open 且超过 questionRemindMs 只提醒一次）；FrontBridge 存活判定已补；单测 11 + 集成测 4。**未做**：偏离 mandate 的语义评估（确定性 Watchdog 不判语义）、Phase 2 自动恢复（需新 actor/审计/限额/canRetry，保持零自动恢复）、旧 `_scratch` watchdog 计划任务退役 |
+| Watchdog v2 | ◐ 观察规则上线；语义偏离/自动恢复明确未做 | progress-stalled（仅 running + 无 parked report/无 attention/无 undelivered + agent idle 且无 job/subagent/pending effect + 超过 progressStaleMs）、repeated-failure（failureWindowMs 内 ≥failureThreshold 次 failed 且最新仍 failed）、question-reminder（Question 仍 open 且超过 questionRemindMs 只提醒一次）已上线（STATUS §44；单测 11 + 集成测 4；live health.watchdog ready、0 finding）。旧 `_scratch` 常驻值守已退役（STATUS §45：两个计划任务 Disabled、旧 loop 进程已停、`self/brief.mjs` 旧桥移除；脚本/日志/状态保留并备份）。**未做**：偏离 mandate 的语义评估（确定性 Watchdog 不判语义）、Phase 2 自动恢复（需新 actor/审计/限额/canRetry，保持零自动恢复）、live 制造 raised 场景；旧 `_scratch` verifier 有独立重跑价值但当前无消费者，已停常驻，可作手工入口 |
 | rb-speculate 投机执行 | ◐ | v1 已落地并部署（b1a0b7d，STATUS §42）：默认关闭，确定性只读预取 runner，KV/TTL/配额/熔断/面板设置/status 已有；**未做**：真 LLM 只读定位 runner、live 显式开启与 would_accept 场景验收 |
-| rb-verify 收尾 | ◐ | 本文件 + 006 运维/回滚节已写；旧别名/一次性桥彻底清理、审计文档定稿未做 |
+| rb-verify 收尾 | ◐ | 本文件 + 006 运维/回滚节已写；旧 `_scratch` watchdog/verifier 常驻值守退役、`self/brief.mjs` 的旧 watchdog 桥移除已做（STATUS §45）；旧别名/其余一次性桥彻底清理、审计文档定稿未做 |
 | 故障注入回归（宿主级） | ◐ | 已自然观察到：宿主重启中断 assignment→`endedReason:hostRestarted`→恢复 assignment 带提示继续（05:43Z 票 86）；重复 fanout（148/149）；412→blocked→人工 retry；broker 拒收/模块缺失/写失败的重试单测（recall/watchdog/outbox）。**未做**系统化宿主级故障注入脚本 |
 
 ## 现场
@@ -49,7 +49,7 @@
 ## 接下来（未完成，按优先级）
 
 1. **真机外部输入类**：等真实消息/评论触发后验阿箸Azure 私信、普通用户私信、评论 Policy、风险命令确认；飞书真机回归。
-2. **Watchdog v2**：progress-stalled/repeated-failure/催办/偏离评估 + Phase 2 自动恢复（明确规则、审计、限额、`canRetry`），并做一次 live raised 场景验收。
-3. **rb-speculate 设计与 v1**（显式开启、只读草稿、预算上限、丢弃率可见；先 GitHub issue 只读复现一类场景——但 GitHub e2e 暂缓中，可换 local/评论源）。
-4. **rb-verify**：一次性桥/旧别名清理与回滚点整理、审计文档定稿；宿主级故障注入脚本化。
+2. **Watchdog 后续**：一次 live raised 场景验收；若要做偏离 mandate 的语义评估或 Phase 2 自动恢复（明确规则/新 actor/审计/限额/`canRetry`），需另立决定；旧 verifier 若要恢复自动复核需补消费者与解析器修正。
+3. **rb-speculate 后续**：v1 已落地但默认关闭；显式开启后的 live 只读草稿/would_accept 场景验收未做，真 LLM 只读定位 runner 未做。
+4. **rb-verify**：旧别名/其余一次性桥清理、回滚点整理、审计文档定稿；宿主级故障注入脚本化。
 5. 18:00 B 站值班轮（自动触发）。
