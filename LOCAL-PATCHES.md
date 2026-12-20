@@ -228,7 +228,7 @@
 
 ## 8. 2026-12-20 定稿补充：`f05e17e..5f4386c` 的本地改动登记（P4a 落地 → P4b/P5/P6）
 
-> 采集时点：2026-12-20 18:45（Asia/Shanghai），分支 `refactor/superagent-two-layer-20261219` @ `5f4386c`（工作树干净）。依据：`git log --oneline f05e17e..HEAD`（23 个提交）与 `git diff --name-status f05e17e..HEAD`；对官方基线 `e27cc1e` 的总差异为 232 个路径（`git diff --name-status e27cc1e..HEAD`）。§7 标题所写「P4a 未 build/deploy/提交」已过时：P4a 实际以 `d003d70`/`d257dbc` 提交，之后 S8 真机通过（`5ca4940`、`8a989a8`）；本节为后续增量登记，旧 §1–§7 保留作历史对账底稿。
+> 采集时点：2026-12-20 18:45（Asia/Shanghai），分支 `refactor/superagent-two-layer-20261219` @ `5f4386c`（工作树干净）。依据：`git log --oneline f05e17e..HEAD`（22 个提交）与 `git diff --name-status f05e17e..HEAD`；对官方基线 `e27cc1e` 的总差异为 232 个路径（`git diff --name-status e27cc1e..HEAD`）。§7 标题所写「P4a 未 build/deploy/提交」已过时：P4a 实际以 `d003d70`/`d257dbc` 提交，之后 S8 真机通过（`5ca4940`、`8a989a8`）；本节为后续增量登记，旧 §1–§7 保留作历史对账底稿。
 >
 > 归属口径沿用图例：U = 留在上游文件的薄 seam/核心扩展（升级需重放）；L = 本地业务/扩展边界；T = 测试/文档/构建。**`LOCAL-PATCHES.md` 是唯一差异清单**：升级时以 `git diff --name-status <upstream>..HEAD` 与本节 + §1–§7 联合核对；未登记的官方路径改动视为 CI fail。
 
@@ -267,4 +267,4 @@
 - **一次性桥/旧别名**：`DSH_SUPERAGENT_LOCAL_ALLOWED`、`DSH_SUPERAGENT_MASTER_SESSION_ID`、HTTP `masterId`、`masterSessionId` 配置键、客户端 `openSession` 管道已在 `313af1b` 移除（`tests/master-session.spec.ts`、`tests/local.spec.ts` 断言忽略/拒绝）；`KV.runtime.masterId` 的旧存储键按 §1.2 保留用于兼容已有 DB，不是对外别名。`_scratch/superagent` 旧 watchdog/verifier 常驻与 `self/brief.mjs` 旧 watchdog-run 桥已在 2026-12-20 18:44 退役（详见 `default-workspace/docs/SUPERAGENT-REFACTOR-STATUS-20261219.md` §45）；旧脚本保留在 `_scratch` 供手工用，不再有自动调用者。
 - **剩余本地化边界债**：`src/app/runtime.ts` 仍是 U 核心 + L 安装点混合（DESIGN §6 目标把 `install*` 调用迁出）；`src/app/sessions.ts`、`src/app/http.ts`、`src/app/front-controls.ts` 仍是较厚的 U patch；`src/sources/bili-comments.ts`/`bili-dm.ts` 仍旧兼容模块（发送/凭据函数被统一源复用），未删除。这些属于已登记的「保留/后续迁出」项，不是未登记改动。
 - **已明确不做/另立决定**：Watchdog 的语义偏离评估与 Phase 2 自动恢复、Speculator 真 LLM 只读 runner 与 live 显式开启验收、GitHub 第二账号三仓 e2e、B 站 M3 等真实外部消息触发的盲区（见 `docs/SUPERAGENT-REFACTOR-ACCEPTANCE-20261220.md` 与 STATUS §44–§45）。
-- **测试基线**：最新 lead 复跑 `tsc --noEmit` exit 0；`vitest run --maxWorkers=2` → 82 passed | 1 skipped files，1513 passed | 18 skipped（2026-12-20 18:19）；此后只有文档与 `docs/acceptance` 更新，另跑 `tests/docs.spec.ts` 6/6。
+- **测试基线**：最新 lead 复跑 `tsc --noEmit` exit 0；`vitest run --maxWorkers=2` → **83 passed | 1 skipped files，1515 passed | 18 skipped**（2026-12-20 18:56，含 `tests/fault-injection.spec.ts` 2 例）；`node scripts/fault-injection.mjs` 五场景 83 passed；另有 `tests/docs.spec.ts`、`tests/class-docs.spec.ts` 定向通过。
