@@ -36,7 +36,7 @@
 | Watchdog v2 | ◐ 观察规则上线；语义偏离/自动恢复明确未做 | progress-stalled（仅 running + 无 parked report/无 attention/无 undelivered + agent idle 且无 job/subagent/pending effect + 超过 progressStaleMs）、repeated-failure（failureWindowMs 内 ≥failureThreshold 次 failed 且最新仍 failed）、question-reminder（Question 仍 open 且超过 questionRemindMs 只提醒一次）已上线（STATUS §44；单测 11 + 集成测 4；live health.watchdog ready、0 finding）。旧 `_scratch` 常驻值守已退役（STATUS §45：两个计划任务 Disabled、旧 loop 进程已停、`self/brief.mjs` 旧桥移除；脚本/日志/状态保留并备份）。**未做**：偏离 mandate 的语义评估（确定性 Watchdog 不判语义）、Phase 2 自动恢复（需新 actor/审计/限额/canRetry，保持零自动恢复）、live 制造 raised 场景；旧 `_scratch` verifier 有独立重跑价值但当前无消费者，已停常驻，可作手工入口 |
 | rb-speculate 投机执行 | ◐ | v1 已落地并部署（b1a0b7d，STATUS §42）：默认关闭，确定性只读预取 runner，KV/TTL/配额/熔断/面板设置/status 已有；**未做**：真 LLM 只读定位 runner、live 显式开启与 would_accept 场景验收 |
 | rb-verify 收尾 | ✅ 文档/清理 | 本文件 + 006 运维/回滚节 + 007 模块表已定稿；旧 `_scratch` watchdog/verifier 常驻值守退役、`self/brief.mjs` 旧 watchdog 桥移除（STATUS §45）；旧别名（`DSH_SUPERAGENT_LOCAL_ALLOWED`、`masterSessionId`/`masterId` HTTP 字段、`DSH_SUPERAGENT_MASTER_SESSION_ID`、客户端 `openSession` 管道）已在 313af1b 核验移除，仅保留内部 KV 键兼容；`LOCAL-PATCHES.md` §8 已登记 `f05e17e..5f4386c` 全部本地改动、升级策略与剩余迁出债。宿主级故障注入脚本仍见下一行（◐） |
-| 故障注入回归（宿主级） | ◐ | 已自然观察到：宿主重启中断 assignment→`endedReason:hostRestarted`→恢复 assignment 带提示继续（05:43Z 票 86）；重复 fanout（148/149）；412→blocked→人工 retry；broker 拒收/模块缺失/写失败的重试单测（recall/watchdog/outbox）。**未做**系统化宿主级故障注入脚本 |
+| 故障注入回归（宿主级） | ✅ 脚本化进程/存储级 | `node scripts/fault-injection.mjs` 五场景矩阵 83 passed（exit 0）：真实子进程在 `BEGIN IMMEDIATE` 中被 SIGKILL 后重开 Store 无半写行、原提交完好、`PRAGMA integrity_check=ok`、可继续写；子进程提交 `watchdog.raised` flow_fact 后投影前退出，重启 Store+FrontBridge 恰好折叠/投递一次，二次重启不重复；FrontBridge 重启/租约/queued_host/双连接（4 passed）；runtime 并发（57 passed）；Watchdog tick 失败回滚（1 passed）。另有自然真机证据：宿主重启中断 assignment→`endedReason:hostRestarted`→恢复 assignment 带提示继续（05:43Z 票 86）、重复 fanout（148/149）、412→blocked→人工 retry、broker 拒收/模块缺失/写失败重试单测。未在 live DSH 宿主上故意杀进程（会打断真实会话），也未模拟整机断电 |
 
 ## 现场
 
@@ -51,5 +51,5 @@
 1. **真机外部输入类**：等真实消息/评论触发后验阿箸Azure 私信、普通用户私信、评论 Policy、风险命令确认；飞书真机回归。
 2. **Watchdog 后续**：一次 live raised 场景验收；若要做偏离 mandate 的语义评估或 Phase 2 自动恢复（明确规则/新 actor/审计/限额/`canRetry`），需另立决定；旧 verifier 若要恢复自动复核需补消费者与解析器修正。
 3. **rb-speculate 后续**：v1 已落地但默认关闭；显式开启后的 live 只读草稿/would_accept 场景验收未做，真 LLM 只读定位 runner 未做。
-4. **rb-verify**：旧别名/其余一次性桥清理、回滚点整理、审计文档定稿；宿主级故障注入脚本化。
+4. **rb-verify**：文档/清理与故障注入矩阵已完成；无必须项。剩余为环境中性可选项（真实宿主杀进程演练、旧 verifier 重启用等），需另立决定。
 5. 18:00 B 站值班轮（自动触发）。

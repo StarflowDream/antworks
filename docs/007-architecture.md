@@ -508,6 +508,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
+| `tests/fault-injection.spec.ts` | Host-level fault injection against real SQLite files: a separate Node process SIGKILLed inside an open write transaction leaves no partial row, the reopened Store reports `PRAGMA integrity_check=ok` and accepts new writes; a child process that commits a `watchdog.raised` flow fact and exits before projection is recovered exactly once by a restarted Store + FrontBridge (one notice, one wake, no repeat after a second restart). `node scripts/fault-injection.mjs` runs this file plus FrontBridge restart/lease recovery, runtime concurrency and Watchdog tick rollback as a five-scenario matrix |
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
 
