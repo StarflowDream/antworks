@@ -940,6 +940,13 @@ describe('the Executor\'s parts', () => {
       answers: 'tr9' })!
     expect(ready.id).toMatch(/^report:/)
     expect(JSON.parse(ready.text)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: 't1' }, trigger_id: 'tr1', state: 'ready', answer_to: 'tr9', summary: 'Done' })
+    // Bilibili tickets: the worker report cannot deliver a message; withhold answer_to and tell the orchestrator
+    // to post the reply text via orchestrator_reply.
+    const biliTicket = { ...ticket, attention: undefined, channels: [{ source: 'bili', thread: 'bili:dm:1', address: { kind: 'dm', uid: '1' } }] } as unknown as Ticket
+    const biliReport = JSON.parse(reportRelay(biliTicket, { state: 'ready', summary: '已回复…回复原文：「x」', answers: 'tr9' })!.text)
+    expect(biliReport).toMatchObject({ kind: 'worker_report', state: 'ready', delivery: 'not_sent', summary: '已回复…回复原文：「x」' })
+    expect(biliReport).not.toHaveProperty('answer_to')
+    expect(biliReport.note).toContain('orchestrator_reply')
   })
   it('tells the orchestrator to accept a trusted Bilibili DM and gives the worker its route/command facts', async () => {
     const meta = { channel: 'dm', route: 'owner', routeLabel: '主人', commands: 'allow', commandDetected: true, commandRisky: true,

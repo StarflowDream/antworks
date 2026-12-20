@@ -99,7 +99,10 @@ export function deriveBiliInbound(message: Pick<OutboundMessage, 'id' | 'channel
   const reply = /^reply:(bili:(?:dm|comment):[^:]+:[^:]+):/.exec(id)
   if (!triggerId && reply) triggerId = reply[1]
   if (triggerId?.startsWith('bili:')) return triggerId.slice('bili:'.length)
-  return message.channel.thread.startsWith('bili:') ? message.channel.thread.slice('bili:'.length) : message.channel.thread
+  // Engine ids are hashed trigger ids (`ack:<hex>`) or ticket/text based (`reply:<ticket>:<hash>`), so the readable
+  // branches above miss them. Never fall back to the thread-level `dm:<uid>`: every later DM from the same user would
+  // collide with the first outbox record. The message id itself is unique per acknowledgement / reply.
+  return message.id
 }
 
 function threadFor(channel: BiliTarget): string {

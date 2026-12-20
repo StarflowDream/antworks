@@ -108,8 +108,10 @@ export function followupRelay(message: { trigger_id: string },
 export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string): Relay {
   const id = key('worker-result', ticket.id, ticket.updatedAt, text)
   const summary = text.length > 600 ? { summary: text.slice(0, 600), chars: text.length } : { summary: text }
-  const report = { kind: 'worker_report', ticket: brief(ticket), trigger_id: ticket.origin.triggerId, state, ...replyTo ? { answer_to: replyTo } : {},
-    ...summary, read: `ticket/${ticket.id}/result` }
+  const bili = ticket.channels?.some(channel => channel.source === 'bili') ?? false
+  const report = { kind: 'worker_report', ticket: brief(ticket), trigger_id: ticket.origin.triggerId, state,
+    ...replyTo && !bili ? { answer_to: replyTo } : {}, ...summary, read: `ticket/${ticket.id}/result`,
+    ...bili ? { delivery: 'not_sent', note: 'A worker report never sends a Bilibili message itself: "已回复…" in a summary is NOT delivery and answer_to is withheld on this channel. Call orchestrator_reply now — purpose result, ticket_id, text = the reply text from this summary (or purpose answer with the answered trigger_id) — otherwise the person receives nothing.' } : {} }
   return { id: `report:${id}`, text: JSON.stringify(report) }
 }
 /**

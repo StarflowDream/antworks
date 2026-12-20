@@ -259,6 +259,10 @@ describe('bili SourceKind mapping and poll loop', () => {
     const idA = biliOutboxRecordId({ purpose: 'auto_dm_reply', channel: { kind: 'dm', uid: OWNER }, text: '收到', inboundEventId: inboundA, replyKind: 'acknowledgement' })
     const idB = biliOutboxRecordId({ purpose: 'auto_dm_reply', channel: { kind: 'dm', uid: OWNER }, text: '收到', inboundEventId: inboundB, replyKind: 'acknowledgement' })
     expect(idA).not.toBe(idB)
+    // An engine reply built from ticket.channels[0] may lack inbound_event_id: it must key by its own message id,
+    // never by the shared thread id.
+    const replyMsg = { id: 'reply:4c4bf84c:abc', channel: { source: 'bili', thread: `bili:dm:${OWNER}`, address: { kind: 'dm', uid: OWNER } } } as never
+    expect(deriveBiliInbound(replyMsg)).toBe('reply:4c4bf84c:abc')
   })
 
   it('first poll seeds both channels; later polls emit only unseen comments and classified DMs with notice/auto-reply routing', async () => {
