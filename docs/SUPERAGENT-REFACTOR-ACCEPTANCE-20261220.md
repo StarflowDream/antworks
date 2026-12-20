@@ -33,8 +33,8 @@
 | 飞书路径不回归 | ◐ | feishu source 单测（`sources.spec.ts` 71 例）过；**未做真机外部飞书消息回归** |
 | GitHub 三仓 issue/PR 端到端 | ✗ 暂缓 | allowed 仅 `StarflowDream`＝agent 自己（Source 跳过自己）；三仓 open issue/PR＝0；主人 14:2x 指示「第二个账号暂时用不上，先不测」（STATUS §29） |
 | B 站 M3 其余真机盲区 | ✗ 待真实消息 | 阿箸Azure 私信、普通用户私信（礼貌回复/不执行命令）、评论 Policy、风险命令先向主人确认一次——均需真实对应账号来信/评论，live 无人可造 |
-| Watchdog 后续 | ✗ | progress-stalled（保守条件）、repeated-failure、Question 催办、偏离 mandate、Phase 2 自动恢复（需新 actor/审计/限额/canRetry）；旧 `_scratch` watchdog 计划任务未退役 |
-| rb-speculate 投机执行 | ✗ | 未设计未实现（OFFICIAL-IDEAS:49） |
+| Watchdog v2 | ◐ 代码/测试完成，真机见 STATUS §44 | 已加 progress-stalled（仅 running + 无 parked report/无 attention/无 undelivered + agent idle 且无 job/subagent/pending effect + 超过 progressStaleMs）、repeated-failure（failureWindowMs 内 ≥failureThreshold 次 failed 且最新仍 failed）、question-reminder（Question 仍 open 且超过 questionRemindMs 只提醒一次）；FrontBridge 存活判定已补；单测 11 + 集成测 4。**未做**：偏离 mandate 的语义评估（确定性 Watchdog 不判语义）、Phase 2 自动恢复（需新 actor/审计/限额/canRetry，保持零自动恢复）、旧 `_scratch` watchdog 计划任务退役 |
+| rb-speculate 投机执行 | ◐ | v1 已落地并部署（b1a0b7d，STATUS §42）：默认关闭，确定性只读预取 runner，KV/TTL/配额/熔断/面板设置/status 已有；**未做**：真 LLM 只读定位 runner、live 显式开启与 would_accept 场景验收 |
 | rb-verify 收尾 | ◐ | 本文件 + 006 运维/回滚节已写；旧别名/一次性桥彻底清理、审计文档定稿未做 |
 | 故障注入回归（宿主级） | ◐ | 已自然观察到：宿主重启中断 assignment→`endedReason:hostRestarted`→恢复 assignment 带提示继续（05:43Z 票 86）；重复 fanout（148/149）；412→blocked→人工 retry；broker 拒收/模块缺失/写失败的重试单测（recall/watchdog/outbox）。**未做**系统化宿主级故障注入脚本 |
 

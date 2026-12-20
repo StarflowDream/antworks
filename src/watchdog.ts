@@ -7,6 +7,7 @@ import type { QuestionRecord, ReportState, Thread, Ticket } from './core/model.t
 
 export type WatchdogSeverity = 'info' | 'warning' | 'action-needed'
 export type WatchdogKind = 'eval-overdue' | 'assignment-not-started' | 'worker-stuck' | 'delivery-error' | 'question-waiting' | 'worker-lost'
+  | 'progress-stalled' | 'repeated-failure' | 'question-reminder'
 /** An existing must notice that already tells the front window about a finding; Watchdog v1 never wakes for those. */
 export type WatchdogCover = 'task.blocked' | 'task.failed' | 'attention.raised' | 'answer.delivery_failed'
 /** Deterministic evidence of one finding: state observed, how long it lasted, and the last durable action it rests on. */
@@ -23,10 +24,14 @@ export interface WatchdogEvidence {
   deliveryError?: string
   /** Prerequisite tickets the pending Assignment is legally waiting for; such an Assignment is not reported. */
   waitingOn?: string[]
-  /** Only worker-lost: the worker agent was missing in the quiescence snapshot. */
-  agent?: 'missing'
-  /** Only worker-lost: when the quiescence snapshot was taken. */
+  /** Only worker-lost / progress-stalled: the worker agent was missing or idle in the quiescence snapshot. */
+  agent?: 'missing' | 'idle'
+  /** Only worker-lost / progress-stalled: when the quiescence snapshot was taken. */
   checkedAt?: string
+  /** Only repeated-failure: how many failed reports fell inside the window (including the latest one). */
+  failureCount?: number
+  /** Only repeated-failure: the failed Assignments counted, oldest first. */
+  failureAssignmentIds?: string[]
 }
 
 export type WatchdogFinding = {
@@ -71,6 +76,14 @@ export interface WatchdogInput {
   now?: string | number
   /** How old a pending assignment must be before it is reported (default 5 min). */
   staleMs?: number
+  /** How long a running Assignment may stay quiet with an idle agent before progress-stalled (default 10 min). */
+  progressStaleMs?: number
+  /** How many failed reports within failureWindowMs make a repeated-failure finding (default 3). */
+  failureThreshold?: number
+  /** Sliding window for repeated-failure (default 6 hours). */
+  failureWindowMs?: number
+  /** How long an open Question waits for a person before one reminder (default 30 min). */
+  questionRemindMs?: number
   /** Global processing pause: no findings at all while paused (legally parked work is not reported). */
   paused?: boolean
   /** Current Question records (store.questions); a delivery_failed Question already has an answer.delivery_failed must notice. */
@@ -85,6 +98,25 @@ const elapsed = (now: number, at: string | undefined): number | undefined => {
   const ms = toMs(at)
   return Number.isFinite(ms) ? Math.max(0, now - ms) : undefined
 }
+type Assignment = Ticket['assignments'][number]
+/** The latest timestamp the Assignment can prove activity at: a report, a delivery, a turn end, or its start. */
+export function watchdogProgressActivityAt(assignment: Assignment): string | undefined {
+  const candidates = [assignment.report?.at, assignment.deliveredAt, assignment.idleAt, assignment.startedAt, assignment.createdAt]
+    .filter((value): value is string => value !== undefined)
+  let best: string | undefined
+  let bestMs = -Infinity
+  for (const value of candidates) {
+    const ms = toMs(value)
+    if (Number.isFinite(ms) && ms > bestMs) { best = value; bestMs = ms }
+  }
+  return best
+}
+/** True when the quiescence entry describes a plain, live worker with nothing in flight. */
+function workerQuiescent(entry: WatchdogQuiescenceTicket): boolean {
+  return entry.exists && !entry.ended && !entry.stopping && !entry.settling && !entry.starting && !entry.resuming
+    && entry.pending_effects.length === 0 && entry.jobs.length === 0 && entry.subagents.length === 0
+    && entry.unknown.length === 0 && entry.error === undefined
+}
 
 /**
  * Scan durable state for things a person (or an independent Watchdog session) should look at.
@@ -97,6 +129,10 @@ export function scanWatchdog(input: WatchdogInput): WatchdogFinding[] {
   if (input.paused) return []
   const now = toMs(input.now ?? Date.now())
   const staleMs = Math.max(0, input.staleMs ?? 5 * 60_000)
+  const progressStaleMs = Math.max(0, input.progressStaleMs ?? 10 * 60_000)
+  const failureThreshold = Math.max(2, Math.floor(input.failureThreshold ?? 3))
+  const failureWindowMs = Math.max(0, input.failureWindowMs ?? 6 * 60 * 60_000)
+  const questionRemindMs = Math.max(0, input.questionRemindMs ?? 30 * 60_000)
   const questions = input.questions ?? []
   const findings: WatchdogFinding[] = []
 
@@ -134,6 +170,26 @@ export function scanWatchdog(input: WatchdogInput): WatchdogFinding[] {
         evidence: { state: 'open', questionId: ticket.attention.id },
         suggestion: '已有 attention.raised must 通知告知前台，Watchdog 不重复唤醒。',
       })
+      // One reminder per Question, only while it is still waiting for a person to answer. A Question that was answered
+      // (even if delivery is pending) has its own route and is never reminded here.
+      const liveQuestion = questions.find(question => question.ticket_id === ticket.id && question.question_id === ticket.attention!.id)
+      if (liveQuestion && liveQuestion.status === 'open') {
+        const askedMs = toMs(liveQuestion.asked_at)
+        const waitedMs = Number.isFinite(askedMs) ? Math.max(0, now - askedMs) : undefined
+        if (waitedMs !== undefined && waitedMs > questionRemindMs) {
+          const waitedMin = Math.round(waitedMs / 60_000)
+          findings.push({
+            kind: 'question-reminder',
+            severity: 'warning',
+            id: ticket.id,
+            summary: `工单「${ticket.title}」的问题 ${liveQuestion.question_id} 仍在等人回答，已等待 ${waitedMin} 分钟：${liveQuestion.text}`,
+            key: `question-reminder:${ticket.id}:${liveQuestion.question_id}`,
+            wake: true,
+            evidence: { state: 'open', at: liveQuestion.asked_at, elapsedMs: waitedMs, questionId: liveQuestion.question_id },
+            suggestion: `请主人记得答复该问题（superagent_answer 或面板回复；需确认，Watchdog 不会代答）。每条问题只提醒一次。`,
+          })
+        }
+      }
     }
     if (ticket.delivery) {
       // A delivery_failed Question already got an answer.delivery_failed must notice; only an uncovered ticket.delivery wakes.
@@ -190,6 +246,64 @@ export function scanWatchdog(input: WatchdogInput): WatchdogFinding[] {
         suggestion: `已有 ${coveredBy} must 通知告知前台，Watchdog 不重复唤醒。`,
       })
     }
+    // repeated-failure: the same open ticket keeps failing. A single failed report is already covered by task.failed;
+    // this rule only wakes when the latest report is still failed and enough failed reports fall inside the window.
+    if (latest.report?.state === 'failed') {
+      const failed = ticket.assignments.flatMap(assignment => {
+        const report = assignment.report
+        if (report?.state !== 'failed') return []
+        const at = toMs(report.at)
+        return Number.isFinite(at) && at <= now && now - at <= failureWindowMs ? [{ assignment, report, at }] : []
+      })
+      if (failed.length >= failureThreshold) {
+        const latestFailure = failed.findLast(item => item.assignment.id === latest.id && item.report.at === latest.report!.at) ?? failed[failed.length - 1]!
+        const held = Math.max(0, now - latestFailure.at)
+        const windowMin = Math.round(failureWindowMs / 60_000)
+        const ids = failed.map(item => item.assignment.id)
+        findings.push({
+          kind: 'repeated-failure',
+          severity: 'action-needed',
+          id: ticket.id,
+          summary: `工单「${ticket.title}」在 ${windowMin} 分钟内已连续 ${failed.length} 次报 failed（最近一次 ${latest.report.at}：${latest.report.summary}）`,
+          key: `repeated-failure:${ticket.id}:${latestFailure.assignment.id}:${latestFailure.report.at}:${failed.length}`,
+          wake: true,
+          evidence: {
+            state: 'failed', at: latestFailure.report.at, elapsedMs: held, assignmentId: latestFailure.assignment.id,
+            reportState: 'failed', failureCount: failed.length, failureAssignmentIds: ids,
+          },
+          suggestion: `建议先看最近几次失败报告与 worker 日志，确认根因后再决定 superagent_stop 或修复后 superagent_retry(ticket_id=${ticket.id}, expected_version=…)（需确认；Watchdog 不会自动重试或停止）。`,
+        })
+      }
+    }
+    // progress-stalled: conservative — a running Assignment with no parked report, no open question and nothing left
+    // to deliver, whose worker agent is idle with no jobs/subagents/pending effects and has been quiet past the window.
+    if (latest.state === 'running' && !ticket.attention && ticket.undelivered.length === 0
+      && (latest.report === undefined || latest.report.state === 'progress')) {
+      const entry = input.quiescence?.tickets.find(item => item.ticket_id === ticket.id)
+      if (entry && entry.agent === 'idle' && workerQuiescent(entry)) {
+        const at = watchdogProgressActivityAt(latest)
+        const atMs = at === undefined ? NaN : toMs(at)
+        if (at !== undefined && Number.isFinite(atMs) && now - atMs > progressStaleMs) {
+          const held = Math.max(0, now - atMs)
+          const quietMin = Math.round(held / 60_000)
+          const evidence: WatchdogEvidence = {
+            state: latest.report?.state === 'progress' ? 'progress' : 'running', at, elapsedMs: held,
+            assignmentId: latest.id, agent: 'idle', ...latest.report ? { reportState: latest.report.state } : {},
+          }
+          if (input.quiescence?.checked_at !== undefined) evidence.checkedAt = input.quiescence.checked_at
+          findings.push({
+            kind: 'progress-stalled',
+            severity: 'warning',
+            id: ticket.id,
+            summary: `工单「${ticket.title}」的 Assignment ${latest.id} 仍为 running，但 worker 已空闲 ${quietMin} 分钟且无进行中的 job/subagent`,
+            key: `progress-stalled:${ticket.id}:${latest.id}:${at}`,
+            wake: true,
+            evidence,
+            suggestion: `建议由人确认 worker 是否停在半途（superagent_status 查看当前状态）；确认后可 superagent_stop 或 superagent_retry(ticket_id=${ticket.id}, expected_version=…)（需确认；Watchdog 不会自动执行）。`,
+          })
+        }
+      }
+    }
     // worker-lost: conservative — only a running Assignment with no pending launch/delivery effect, not stopping, no
     // jobs/subagents and no unknown host services is reported; a waiting/blocked/failed/ready/dropped report or an
     // open question has its own route (or is legally parked), so it is never called lost here.
@@ -197,10 +311,7 @@ export function scanWatchdog(input: WatchdogInput): WatchdogFinding[] {
     const parked = report !== undefined && report.state !== 'progress'
     if (latest.state === 'running' && !ticket.attention && !parked) {
       const entry = input.quiescence?.tickets.find(item => item.ticket_id === ticket.id)
-      if (entry && entry.exists && !entry.ended && entry.agent === 'missing'
-        && !entry.stopping && !entry.settling && !entry.starting && !entry.resuming
-        && entry.pending_effects.length === 0 && entry.jobs.length === 0 && entry.subagents.length === 0
-        && entry.unknown.length === 0 && entry.error === undefined) {
+      if (entry && entry.agent === 'missing' && workerQuiescent(entry)) {
         const at = latest.startedAt ?? latest.createdAt
         const evidence: WatchdogEvidence = { state: 'running', at, assignmentId: latest.id, agent: 'missing' }
         const held = elapsed(now, at)

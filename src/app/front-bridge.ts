@@ -23,6 +23,7 @@ import {
 } from '../core/index.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import type { Store } from './store.ts'
+import { watchdogProgressActivityAt } from '../watchdog.ts'
 
 /** The single logical consumer of FrontBridge notices; it is independent of any front Session id. */
 export const FRONT_CONSUMER = 'front'
@@ -148,6 +149,25 @@ export function noticeLiveness(store: Pick<Store, 'tickets' | 'questions'>, noti
     if (rule === 'worker-lost') {
       if (!latest || latest.id !== textOf(evidence.assignmentId) || latest.state !== 'running') return { live: false, nextState: 'resolved', reason: 'assignment_changed' }
       if (ticket.attention || (latest.report !== undefined && latest.report.state !== 'progress')) return { live: false, nextState: 'resolved', reason: 'report_changed' }
+      return { live: true, ticket }
+    }
+    if (rule === 'progress-stalled') {
+      if (!latest || latest.id !== textOf(evidence.assignmentId) || latest.state !== 'running') return { live: false, nextState: 'resolved', reason: 'assignment_changed' }
+      if (ticket.attention || ticket.undelivered.length > 0 || (latest.report !== undefined && latest.report.state !== 'progress')) return { live: false, nextState: 'resolved', reason: 'report_changed' }
+      if (watchdogProgressActivityAt(latest) !== textOf(evidence.at)) return { live: false, nextState: 'resolved', reason: 'activity_changed' }
+      return { live: true, ticket }
+    }
+    if (rule === 'repeated-failure') {
+      if (!latest || latest.id !== textOf(evidence.assignmentId) || latest.report?.state !== 'failed' || latest.report.at !== textOf(evidence.at)) {
+        return { live: false, nextState: 'resolved', reason: 'report_changed' }
+      }
+      return { live: true, ticket }
+    }
+    if (rule === 'question-reminder') {
+      const questionId = textOf(evidence.questionId)
+      const question = questionId ? store.questions.get(questionId) : undefined
+      if (!question || question.ticket_id !== ticket.id || question.status !== 'open') return { live: false, nextState: 'resolved', reason: 'question_answered' }
+      if (ticket.attention?.id !== questionId) return { live: false, nextState: 'resolved', reason: 'question_cleared' }
       return { live: true, ticket }
     }
     return { live: false, nextState: 'resolved', reason: 'unknown_watchdog_rule' }

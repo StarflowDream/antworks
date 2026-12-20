@@ -26,6 +26,14 @@ export interface WatchdogHost {
   intervalMs?: number
   /** Passed to scanWatchdog; defaults to five minutes there. */
   staleMs?: number
+  /** Passed to scanWatchdog; defaults to ten minutes there. */
+  progressStaleMs?: number
+  /** Passed to scanWatchdog; defaults to three failed reports there. */
+  failureThreshold?: number
+  /** Passed to scanWatchdog; defaults to six hours there. */
+  failureWindowMs?: number
+  /** Passed to scanWatchdog; defaults to thirty minutes there. */
+  questionRemindMs?: number
   logger?: (message: string, error?: unknown) => void
 }
 
@@ -55,6 +63,7 @@ function evidenceDigest(evidence: WatchdogEvidence): string {
   if (evidence.at !== undefined) parts.push(`at=${evidence.at}`)
   if (evidence.elapsedMs !== undefined) parts.push(`已持续=${Math.round(evidence.elapsedMs / 1000)}s`)
   if (evidence.deliveryError !== undefined) parts.push(`error=${evidence.deliveryError.slice(0, 200)}`)
+  if (evidence.failureCount !== undefined) parts.push(`失败次数=${evidence.failureCount}`)
   if (evidence.waitingOn?.length) parts.push(`waitingOn=${evidence.waitingOn.join(',')}`)
   if (evidence.checkedAt !== undefined) parts.push(`checked_at=${evidence.checkedAt}`)
   return parts.join('，')
@@ -73,6 +82,10 @@ export class Watchdog {
   private readonly nowMs: () => number
   private readonly intervalMs: number
   private readonly staleMs?: number
+  private readonly progressStaleMs?: number
+  private readonly failureThreshold?: number
+  private readonly failureWindowMs?: number
+  private readonly questionRemindMs?: number
   private readonly log: (message: string, error?: unknown) => void
   /** Incidents raised by this instance and not yet resolved, keyed by their stable evidence key. */
   private readonly active = new Map<string, WatchdogFinding>()
@@ -90,6 +103,10 @@ export class Watchdog {
     this.nowMs = host.now ?? (() => Date.now())
     this.intervalMs = host.intervalMs ?? 60_000
     this.staleMs = host.staleMs
+    this.progressStaleMs = host.progressStaleMs
+    this.failureThreshold = host.failureThreshold
+    this.failureWindowMs = host.failureWindowMs
+    this.questionRemindMs = host.questionRemindMs
     this.log = host.logger ?? (() => {})
   }
 
@@ -151,6 +168,10 @@ export class Watchdog {
       const findings = scanWatchdog({
         threads, tickets, questions, now: nowMs,
         ...this.staleMs !== undefined ? { staleMs: this.staleMs } : {},
+        ...this.progressStaleMs !== undefined ? { progressStaleMs: this.progressStaleMs } : {},
+        ...this.failureThreshold !== undefined ? { failureThreshold: this.failureThreshold } : {},
+        ...this.failureWindowMs !== undefined ? { failureWindowMs: this.failureWindowMs } : {},
+        ...this.questionRemindMs !== undefined ? { questionRemindMs: this.questionRemindMs } : {},
         ...quiescence !== undefined ? { quiescence } : {},
       })
       const current = new Map(watchdogIncidents(findings).map(finding => [finding.key, finding] as const))
