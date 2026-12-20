@@ -388,7 +388,7 @@ export const FLOW_FACT_KINDS = [
   'task.ready', 'task.blocked', 'task.failed', 'task.dropped',
   'task.completed', 'task.merged', 'task.stopped', 'task.cancelled', 'task.resumed',
   'attention.raised', 'answer.accepted', 'answer.delivered', 'answer.read', 'answer.delivery_failed',
-  'attention.resolved', 'pause.changed',
+  'attention.resolved', 'pause.changed', 'watchdog.raised', 'watchdog.resolved',
 ] as const
 export type FlowFactKind = (typeof FLOW_FACT_KINDS)[number]
 export const FLOW_FACT_WAKES = ['quiet', 'must'] as const

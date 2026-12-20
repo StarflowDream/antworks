@@ -126,6 +126,32 @@ export function noticeLiveness(store: Pick<Store, 'tickets' | 'questions'>, noti
     if (isTerminalQuestionStatus(question.status)) return { live: false, nextState: question.status, reason: `question_${question.status}` }
     return { live: false, nextState: 'resolved', reason: `question_${question.status}` }
   }
+  if (notice.topic_kind === 'watchdog') {
+    // A watchdog notice is a pointer to a condition, not to the ticket: it is live only while its own evidence still
+    // matches the current domain. A resolved fact (or any terminal state), an ended ticket or a changed condition retires
+    // it even though the ticket itself is still open.
+    if (TERMINAL_NOTICE.has(notice.state)) return { live: false, nextState: notice.state as NoticeState, reason: `watchdog_${notice.state}` }
+    if (!liveTicket(ticket)) return { live: false, nextState: 'resolved', reason: 'ticket_ended' }
+    const rule = textOf(notice.payload.rule)
+    const evidence = recordOf(notice.payload.evidence) ?? {}
+    const latest = ticket.assignments.at(-1)
+    if (rule === 'delivery-error') {
+      if (!ticket.delivery || ticket.delivery.at !== textOf(evidence.at)) return { live: false, nextState: 'resolved', reason: 'delivery_recovered' }
+      return { live: true, ticket }
+    }
+    if (rule === 'assignment-not-started') {
+      if (!latest || latest.id !== textOf(evidence.assignmentId) || latest.state !== 'pending' || latest.createdAt !== textOf(evidence.at) || ticket.waitingOn?.length) {
+        return { live: false, nextState: 'resolved', reason: 'assignment_changed' }
+      }
+      return { live: true, ticket }
+    }
+    if (rule === 'worker-lost') {
+      if (!latest || latest.id !== textOf(evidence.assignmentId) || latest.state !== 'running') return { live: false, nextState: 'resolved', reason: 'assignment_changed' }
+      if (ticket.attention || (latest.report !== undefined && latest.report.state !== 'progress')) return { live: false, nextState: 'resolved', reason: 'report_changed' }
+      return { live: true, ticket }
+    }
+    return { live: false, nextState: 'resolved', reason: 'unknown_watchdog_rule' }
+  }
   const payload = notice.payload
   const kind = textOf(payload.kind) ?? ''
   const terminal = TERMINAL_FACT.has(kind)
@@ -158,6 +184,15 @@ const byCreated = (a: WakeRecord, b: WakeRecord): number => a.created_at.localeC
 const rank = (priority: FlowFactPriority): number => PRIORITY_RANK[priority] ?? 2
 const textOf = (value: unknown): string | undefined => typeof value === 'string' && value ? value : undefined
 const numberValue = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? value : undefined
+const recordOf = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+/** Deterministic `key=value` list of a watchdog notice's evidence, sorted by key. */
+const evidenceEntries = (evidence: Record<string, unknown>): string[] =>
+  Object.entries(evidence)
+    .filter(([, value]) => value !== undefined && value !== null && value !== '' && !(Array.isArray(value) && value.length === 0))
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => `${key}=${value === undefined ? '' : Array.isArray(value) ? value.join(',')
+      : typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value)}`)
 const preview = (value: string, max = PREVIEW_CHARS): string => {
   const text = value.replace(/\s+/g, ' ').trim()
   return text.length > max ? `${text.slice(0, max)}…` : text
@@ -382,6 +417,8 @@ export class FrontBridge {
       case 'task.merged':
       case 'task.stopped':
       case 'task.cancelled': this.foldStatusMust(fact, now); break
+      case 'watchdog.raised': this.foldWatchdogRaised(fact, now); break
+      case 'watchdog.resolved': this.foldWatchdogResolved(fact, now); break
       default: break
     }
   }
@@ -581,6 +618,7 @@ export class FrontBridge {
     }
     this.store.bridge.saveNotice(notice)
     if (!terminal) return
+    this.invalidateWatchdogForTicket(ticketId, fact, now)
     // A terminal fact invalidates any still-pending attention notice of the same ticket; only the terminal entry stays wakeable.
     const attentionKey = `ticket:${ticketId}:attention`
     const attention = this.store.bridge.noticeByKey(this.consumerId, attentionKey)
@@ -602,6 +640,98 @@ export class FrontBridge {
         last_event_id: fact.event_id,
       },
     })
+  }
+
+  /** Folds a Watchdog raise into one pending notice per (ticket, rule); a newer raise reopens the same row with a new revision. */
+  private foldWatchdogRaised(fact: FlowFact, now: string): void {
+    if (!fact.ticket_id) return
+    const payload = fact.payload ?? {}
+    const rule = textOf(payload.rule) ?? fact.reason_code
+    if (!rule) return
+    const coalesceKey = fact.coalesce_key ?? `watchdog:${rule}:${fact.ticket_id}`
+    const existing = this.store.bridge.noticeByKey(this.consumerId, coalesceKey)
+    if (existing && this.noticeSeq(existing) >= fact.seq) return
+    const summary = textOf(payload.summary) ?? textOf(fact.summary)
+    const evidence = recordOf(payload.evidence)
+    const suggestion = textOf(payload.suggestion)
+    const notice: NoticeRecord = {
+      notice_id: existing?.notice_id ?? this.noticeIdFor(coalesceKey),
+      consumer_id: this.consumerId,
+      coalesce_key: coalesceKey,
+      topic_kind: 'watchdog',
+      ticket_id: fact.ticket_id,
+      state: 'pending',
+      revision: (existing?.revision ?? 0) + 1,
+      must_wake: true,
+      priority: fact.priority ?? 'normal',
+      payload: {
+        kind: fact.kind,
+        rule,
+        incident_key: textOf(payload.incident_key) ?? fact.event_id,
+        raised_event_id: fact.event_id,
+        state: fact.state ?? textOf(evidence?.state) ?? 'unknown',
+        ...summary !== undefined ? { summary } : {},
+        ...fact.summary_truncated === true ? { summary_truncated: true } : {},
+        ...evidence !== undefined ? { evidence } : {},
+        ...suggestion !== undefined ? { suggestion } : {},
+        ...fact.title !== undefined ? { title: fact.title } : {},
+        last_seq: fact.seq,
+        last_event_id: fact.event_id,
+      },
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    }
+    this.store.bridge.saveNotice(notice)
+  }
+
+  /** Retires the watchdog notice named by a resolved fact (quiet; the front window is not woken again). */
+  private foldWatchdogResolved(fact: FlowFact, now: string): void {
+    const payload = fact.payload ?? {}
+    const rule = textOf(payload.rule) ?? fact.reason_code
+    const coalesceKey = fact.coalesce_key ?? (fact.ticket_id && rule ? `watchdog:${rule}:${fact.ticket_id}` : undefined)
+    if (!coalesceKey) return
+    const existing = this.store.bridge.noticeByKey(this.consumerId, coalesceKey)
+    if (!existing || existing.topic_kind !== 'watchdog') return
+    if (this.noticeSeq(existing) >= fact.seq) return
+    if (TERMINAL_NOTICE.has(existing.state)) return
+    // A resolution names the incident it closes: it must not retire a newer notice that reuses the same (ticket, rule).
+    const incidentKey = textOf(payload.incident_key)
+    const currentKey = textOf(existing.payload.incident_key)
+    if (incidentKey && currentKey && incidentKey !== currentKey) return
+    const raised = textOf(existing.payload.raised_event_id)
+    if (fact.supersedes?.length && raised && !fact.supersedes.includes(raised)) return
+    this.store.bridge.saveNotice({
+      ...existing,
+      state: 'resolved',
+      must_wake: false,
+      revision: existing.revision + 1,
+      updated_at: now,
+      resolved_at: now,
+      payload: {
+        ...existing.payload,
+        ...fact.reason_code !== undefined ? { resolved_reason: fact.reason_code } : {},
+        last_seq: fact.seq,
+        last_event_id: fact.event_id,
+      },
+    })
+  }
+
+  /** A ticket's terminal fact retires its pending/queued watchdog notices at once, like a pending attention notice. */
+  private invalidateWatchdogForTicket(ticketId: string, fact: FlowFact, now: string): void {
+    for (const notice of this.store.bridge.listNotices(this.consumerId)) {
+      if (notice.topic_kind !== 'watchdog' || notice.ticket_id !== ticketId) continue
+      if (this.noticeSeq(notice) >= fact.seq) continue
+      if (notice.state !== 'pending' && notice.state !== 'queued') continue
+      this.store.bridge.saveNotice({
+        ...notice,
+        state: 'resolved',
+        must_wake: false,
+        revision: notice.revision + 1,
+        updated_at: now,
+        resolved_at: now,
+        payload: { ...notice.payload, invalidated_by: fact.kind, invalidated_reason: 'ticket_ended', last_seq: fact.seq, last_event_id: fact.event_id },
+      })
+    }
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -687,6 +817,18 @@ export class FrontBridge {
             lines.push(`  指针：notice_id=${notice.notice_id} revision=${notice.revision} topic=attention ticket_id=${ticketId} question_id=${qid}`)
             lines.push('  提示：调用 superagent_status 确认该问题仍待答复；答复时按当前 superagent_answer 工具的 schema 调用（旧坐标可能已失效）；任何来源的问题都可以在前台回答。')
           }
+          continue
+        }
+        if (notice.topic_kind === 'watchdog') {
+          const payload = notice.payload
+          const rule = textOf(payload.rule) ?? 'unknown'
+          const summary = textOf(payload.summary) ?? '（请查看当前状态）'
+          const evidence = evidenceEntries(recordOf(payload.evidence) ?? {})
+          const suggestion = textOf(payload.suggestion) ?? '（无建议）'
+          lines.push(`  主动观察（Watchdog/${rule}）：${preview(summary)}`)
+          lines.push(`  证据：${evidence.length ? evidence.map(part => preview(part, 220)).join('；') : '（无）'}`)
+          lines.push(`  建议（需确认，Watchdog 不会自动执行）：${preview(suggestion, 300)}`)
+          lines.push(`  指针：notice_id=${notice.notice_id} revision=${notice.revision} topic=watchdog ticket_id=${ticketId}`)
           continue
         }
         const verdict = this.validateNotice(notice)

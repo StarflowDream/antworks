@@ -44,6 +44,7 @@ import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
 import { FrontBridge, type FrontBridgeAdapter, type FrontTarget } from './front-bridge.ts'
+import { Watchdog } from './watchdog.ts'
 import { SkillPolicy, installSkillAllowlist, pluginRootFromModule, type SkillsRegistryLike } from '../local/roles/skills.ts'
 import { installFrontPolicy } from './front-policy.ts'
 import { installFrontControls } from './front-controls.ts'
@@ -120,6 +121,8 @@ export class Runtime extends Service implements SourceHost {
   readonly sessions: Sessions
   /** The only owner of front-window notices, wakes and delivery consumption tracking. */
   readonly bridge: FrontBridge
+  /** Periodic read-only observation of stalled, uncovered work; it only appends watchdog flow facts (no recovery in v1). */
+  readonly watchdog: Watchdog
   /** The single control/query implementation shared by the front window tools, HTTP routes and dispatcher tools. */
   readonly taskService: TaskService
   readonly settings: Settings
@@ -228,6 +231,12 @@ export class Runtime extends Service implements SourceHost {
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+      this.watchdog = new Watchdog({
+        store, health: board.claim('watchdog', { state: 'starting', detail: 'Watchdog has not observed yet', at: now() }),
+        quiescence: ticketIds => this.executor.quiescence(ticketIds),
+        configured: () => setup.configured(), closing: () => this.closing(), now: () => Date.now(),
+        logger: (message, error) => ctx.logger.warn('dsh-superagent watchdog: %s%s', message, error !== undefined ? ` (${String(error)})` : ''),
+      })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(orchestratorSessionId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
@@ -341,6 +350,7 @@ export class Runtime extends Service implements SourceHost {
     this.passes.start()
     this.effects.start()
     this.bridge.start()
+    this.watchdog.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   private httpHost(): HttpHost {
@@ -357,13 +367,13 @@ export class Runtime extends Service implements SourceHost {
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
-    this.closingFlag = true; const passes = this.passes.stop(); const bridgeStopping = this.bridge.stop(); this.stopped.abort()
+    this.closingFlag = true; const passes = this.passes.stop(); const bridgeStopping = this.bridge.stop(); const watchdogStopping = this.watchdog.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
       const ids = [this.orchestratorSessionId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
-      await Promise.allSettled([passes, this.effects.drain(), bridgeStopping, ...agents.map(agent => agent.whenIdle())])
+      await Promise.allSettled([passes, this.effects.drain(), bridgeStopping, watchdogStopping, ...agents.map(agent => agent.whenIdle())])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await this.executor.shutdown()
       this.executor.dispose()

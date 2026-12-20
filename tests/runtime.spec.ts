@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
+import { FRONT_CONSUMER } from '../src/app/front-bridge.ts'
 import { FRONT_ALLOWED_TOOLS } from '../src/app/front-policy.ts'
 import { CUA_DENIED, RESEARCHER_PRESET, ROUTER_TOOLS, WORKER_PRESET, WORK_TOOLS } from '../src/app/sessions.ts'
 import { jobRegistry } from './fixtures/host.ts'
@@ -24,7 +25,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
+import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
@@ -2179,4 +2180,80 @@ it('leaves a ticket waiting on its prerequisites pending across an executor resu
   expect(second.assignments).toHaveLength(1)
   expect(second.assignments[0]!.state).toBe('running')
   expect(relays(`worker-${secondId}`).length).toBeGreaterThan(0)
+})
+
+describe('Watchdog v1 in Runtime', () => {
+  const incident = (id: string, at: string) => ({
+    id, title: `观察 ${id}`, decisionId: 'd1', mandate: {} as Ticket['mandate'], channels: [], assignments: [], inputs: [], undelivered: [],
+    createdAt: at, updatedAt: at, origin: { triggerId: 'trg', triggerIds: ['trg'] }, delivery: { error: `投递失败 ${id}`, at },
+  })
+
+  it('ticks from Runtime into watchdog flow facts and one FrontBridge notice, without calling any TaskService or outbox command', async () => {
+    const at = new Date(Date.parse('2026-12-20T12:00:00.000Z')).toISOString()
+    runtime.store.tickets.save(incident('t-wd', at))
+    const retry = vi.spyOn(runtime.taskService, 'retry')
+    const stop = vi.spyOn(runtime.taskService, 'stop')
+    const stopAll = vi.spyOn(runtime.taskService, 'stopAll')
+    const answer = vi.spyOn(runtime.taskService, 'answer')
+    const submit = vi.spyOn(runtime.taskService, 'submit')
+    const note = vi.spyOn(runtime.taskService, 'note')
+    const pause = vi.spyOn(runtime.taskService, 'pause')
+    const send = vi.spyOn(runtime.outbox, 'send')
+    const retryTicket = vi.spyOn(runtime.engine, 'retryTicket')
+    const stopExecutor = vi.spyOn(runtime.executor, 'stop')
+    const rows = (table: string): number => Number((runtime.store.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n)
+    const commandsBefore = rows('command')
+    const effectsBefore = rows('effect')
+
+    const summary = await runtime.watchdog.tick()
+    expect(summary).toMatchObject({ findings: 1, raised: 1, resolved: 0, active: 1 })
+    const watchdogFacts = runtime.store.flow.listAfter(0, 1000).filter(fact => fact.kind.startsWith('watchdog.'))
+    expect(watchdogFacts).toHaveLength(1)
+    expect(watchdogFacts[0]).toMatchObject({
+      kind: 'watchdog.raised', ticket_id: 't-wd', wake: 'must', priority: 'normal', coalesce_key: 'watchdog:delivery-error:t-wd',
+      payload: { rule: 'delivery-error', evidence: { state: 'delivery_failed', at }, suggestion: expect.stringContaining('superagent_retry') },
+    })
+    expect(runtime.health.watchdog).toMatchObject({ state: 'ready', detail: expect.stringContaining('last tick') })
+
+    runtime.bridge.fold()
+    expect(runtime.store.bridge.noticeByKey(FRONT_CONSUMER, 'watchdog:delivery-error:t-wd')).toMatchObject({
+      topic_kind: 'watchdog', ticket_id: 't-wd', state: 'pending', must_wake: true, priority: 'normal',
+    })
+    for (const spy of [retry, stop, stopAll, answer, submit, note, pause, send, retryTicket, stopExecutor]) expect(spy).not.toHaveBeenCalled()
+    // Only the watchdog fact was added by the tick: no command/effect rows appear beyond the Runtime's own baseline.
+    expect(rows('command')).toBe(commandsBefore)
+    expect(rows('effect')).toBe(effectsBefore)
+
+    // Same evidence on the next tick: no second fact and no second notice revision.
+    expect(await runtime.watchdog.tick()).toMatchObject({ findings: 1, raised: 0, resolved: 0, active: 1 })
+    expect(runtime.store.flow.listAfter(0, 1000).filter(fact => fact.kind === 'watchdog.raised')).toHaveLength(1)
+    runtime.bridge.fold()
+    expect(runtime.store.bridge.noticeByKey(FRONT_CONSUMER, 'watchdog:delivery-error:t-wd')!.revision).toBe(1)
+  })
+
+  it('isolates a failing Watchdog tick to health=error and rolls back its facts, then recovers on the next tick', async () => {
+    const at = '2026-12-20T12:01:00.000Z'
+    runtime.store.tickets.save(incident('t-wd-a', at))
+    runtime.store.tickets.save(incident('t-wd-b', at))
+    const original = runtime.store.flow.append.bind(runtime.store.flow)
+    const spy = vi.spyOn(runtime.store.flow, 'append').mockImplementation(input => {
+      if (input.kind === 'watchdog.raised' && input.ticket_id === 't-wd-b') throw new Error('disk full in watchdog write')
+      return original(input)
+    })
+    const failed = await runtime.watchdog.tick()
+    expect(failed.error).toBe('disk full in watchdog write')
+    expect(runtime.health.watchdog).toMatchObject({ state: 'error', detail: expect.stringContaining('Watchdog tick failed: disk full in watchdog write') })
+    expect(runtime.store.flow.listAfter(0, 1000).filter(fact => fact.kind.startsWith('watchdog.'))).toEqual([])
+    spy.mockRestore()
+
+    expect(await runtime.watchdog.tick()).toMatchObject({ raised: 2, resolved: 0, active: 2 })
+    expect(runtime.store.flow.listAfter(0, 1000).filter(fact => fact.kind === 'watchdog.raised')).toHaveLength(2)
+    expect(runtime.health.watchdog).toMatchObject({ state: 'ready', detail: expect.stringContaining('last tick') })
+  })
+
+  it('stops with the Runtime: a tick after shutdown is skipped and touches nothing', async () => {
+    expect(runtime.health.watchdog).toMatchObject({ state: 'starting' })
+    await runtime.stop()
+    expect(await runtime.watchdog.tick()).toMatchObject({ skipped: 'closing', raised: 0, resolved: 0 })
+  })
 })
