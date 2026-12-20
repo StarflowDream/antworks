@@ -162,6 +162,7 @@ describe('FrontBridge projection and busy/idle digest', () => {
     expect(text).toContain('revision=1')
     expect(text).toContain('ticket_id=t1')
     expect(text).toContain('superagent_status')
+    expect(text).toContain('如需停止可调用 superagent_stop / superagent_stop_all')
     expect(() => JSON.parse(text)).toThrow()
     expect(text).not.toContain('event_id')
     const wake = wakes(h.store)[0]!
@@ -329,6 +330,9 @@ describe('FrontBridge revalidation before delivery', () => {
     expect(h.host.hostMessages).toHaveLength(1)
     const text = h.host.hostMessages[0]!.text
     expect(text).toContain('已停止')
+    // The ticket has ended: its status notice must not suggest stop/answer controls on a closed ticket.
+    expect(text).toContain('该工单已结束，无需再停止或答复')
+    expect(text).not.toContain('如需停止')
     expect(text).toContain('ticket_id=t1')
     expect(text).not.toContain('question_id=q1')
     expect(text).not.toContain('superagent_answer')

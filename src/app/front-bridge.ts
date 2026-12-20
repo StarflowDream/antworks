@@ -839,7 +839,9 @@ export class FrontBridge {
         const summary = textOf(payload.summary) ?? reportSummary ?? textOf(payload.reason)
         lines.push(`  状态：${label}${summary ? `；摘要：${preview(summary)}` : ''}`)
         lines.push(`  指针：notice_id=${notice.notice_id} revision=${notice.revision} topic=status ticket_id=${ticketId}`)
-        lines.push('  提示：调用 superagent_status 查看当前状态与可操作项；如需停止可调用 superagent_stop / superagent_stop_all（按当前工具 schema）。')
+        lines.push(ticket?.ended !== undefined
+          ? '  提示：该工单已结束，无需再停止或答复；可调用 superagent_status 查看当前状态与历史。'
+          : '  提示：调用 superagent_status 查看当前状态与可操作项；如需停止可调用 superagent_stop / superagent_stop_all（按当前工具 schema）。')
       }
     }
     if (remaining > 0) lines.push(`另有 ${remaining} 项未列出；请调用 superagent_status 查看全部。`)
