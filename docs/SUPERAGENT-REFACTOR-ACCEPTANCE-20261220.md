@@ -11,7 +11,7 @@
 | ② 跨窗事件契约（唤醒/摘要/查询/急停/待答/状态） | ✅ | `flow_fact`+`notice`+`wake`+`bridge_cursor` 与 FrontBridge；digest 52ms accepted→consumed；忙碌积压后空闲投递；outbox 140–144 全 sent；S5/S6 真机 |
 | ③ 前台窄工具 / API / 面板同源 | ✅ | 8 个 `superagent_*` 仅注册在前台 Agent；面板 §25/§36（停止全部、逐票停止、note、重试）真机通过；HTTP/工具同走 TaskService；command 幂等 |
 | ④ 面板可见内部会话、worker 技能、CUA 策略 | ✅ | transcript 查看器（摘要+展开全文）；worker `skill(dsh-doc)`、`todo_write` 真机（S8）；CUA 按窗口审批与 fail-closed 写入 006 P4a S7 补记 |
-| ⑤ 本地扩展边界 / 上游合并 / 回滚 | ✅（本机） | LOCAL-PATCHES.md 升级流程；`deploy-local.mjs` 三副本 sha 一致；`rollback-local.mjs` 5 自测 + **live 回滚演练**（STATUS §31/§37、006「部署与回滚操作」）；备份 `_backup/deploy-*` |
+| ⑤ 本地扩展边界 / 上游合并 / 回滚 | ✅（本机） | LOCAL-PATCHES.md 升级流程 + `scripts/check-local-patches.mjs` 自动校验（237 路径登记在 `scripts/local-patches-boundary.json`，6/6 自测）；`deploy-local.mjs` 三副本 sha 一致；`rollback-local.mjs` 5 自测 + **live 回滚演练**（STATUS §31/§37、006「部署与回滚操作」）；备份 `_backup/deploy-*` |
 | ⑥ 真实宿主端到端验收 | ◐ 大部分过，少数待真实外部输入 | 见下「逐项」 |
 
 ## ⑥ 逐项（真机）
