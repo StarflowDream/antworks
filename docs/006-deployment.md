@@ -344,3 +344,9 @@ Existing Sessions are not migrated. `origin` is durable `SessionHeader` metadata
   不加这一条，worker 的 header 永远不会出现 `todo_write`（无论 preset 是否提供）。该配置 volatile，改完 profile patch 热生效。本仓库的部署脚本不管 profile 自己的 `cordis.patch.yml`，手工保留这一条。
 - **宿主 `dsh-tool-todo` 仍没在 worker preset 注册**（单独 cordis 挂载可以；`allowTodo:true` 后 header 里只有 1 个 `todo_write`，返回形状 `{todos,counts}` 来自本地 `src/app/tools/todo.ts`）。所以由 Superagent 的 `executorTools(host, ticket, agent)` 给每个 worker 注册本地 `todo_write`（写 `todo/write` 事件）；宿主 preset 里的 `tool-todo` 行留着无害。
 - 前台白名单（`FRONT_ALLOWED_TOOLS`）未变，本次没有给前台发 `todo_write`。
+
+## P4a S7 补记（2026-12-20，主人实读）
+
+- **按应用审批按窗口记住**：主人查明，一次性的应用访问审批记住的范围是**窗口**，不是全局。前台对话窗（`frontSessionId`，本窗口）允许过 `哔哩哔哩.exe` 之后，该窗口再 `cua.getApp(...)` 约 2.1s 无卡直接成功（不用一直允许）；换一个窗口不继承这份授权。
+- 所以 worker / 子代理窗口的 `cua.getApp` 拿不到前窗的授权，而它们请求审批时没有可点的界面、没人应答，结果是 `APP_ACCESS_TIMED_OUT`（未授权，fail-closed）；隐藏调度窗（orchestrator）本来就不提供 CUA 工具（`forbidCua`/`hideCuaPrompt`）。这是宿主策略的预期结果，不是缺陷：**该 B 站应用实际只有前台对话窗这个窗口可以操作**。
+- 对角色矩阵的含义：`engineer`/`research` worker 与子代理保留 `cua_run_code` 工具面（宿主 CUA 自己的按应用审批仍在），但按上述按窗口策略，未获该窗口批准的应用请求都会超时未授权；需要 CUA 操作外部应用时由前台对话窗来做。
