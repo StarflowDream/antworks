@@ -70,13 +70,16 @@ describe('front control tools: surface', () => {
     const status = await h.runTool(FRONT, 'superagent_status', {}) as unknown as {
       paused: boolean; load: { running: number; queued: number }; domain_version: number; as_of: string
       open: { ticket_id: string; title: string; stage: string; question: Record<string, unknown> | null; attention: { question: string } | null; report: Record<string, unknown> | null }[]
-      ended: unknown[]; setup: { configured: boolean }
+      ended: unknown[]; setup: { configured: boolean }; health: Record<string, { state: string; detail?: string }>
     }
     expect(status.paused).toBe(false)
     expect(status.load.running).toBeGreaterThanOrEqual(1)
     expect(typeof status.domain_version).toBe('number')
     expect(typeof status.as_of).toBe('string')
     expect(status.setup.configured).toBe(true)
+    // Runtime health entries ride along so the front window can see each part, including the watchdog's last tick.
+    expect(status.health['watchdog']).toMatchObject({ state: expect.stringMatching(/starting|ready/) })
+    expect(typeof status.health['watchdog']!.detail).toBe('string')
     const shown = status.open.find(ticket => ticket.ticket_id === first.ticket.id)!
     expect(shown).toMatchObject({ title: first.ticket.title, stage: 'person/answer', attention: { question: '要保留旧接口吗？' }, report: { state: 'progress', summary: '做到一半' } })
     const question = h.runtime.store.questions.openByTicket(first.ticket.id)!

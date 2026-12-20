@@ -13,6 +13,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
 import { FRONT_CONSUMER } from './front-bridge.ts'
 import { askOwnerApproval, type ApprovalPrompt, type UserQuestionsService } from './front-confirm.ts'
+import type { Health } from '../sources/host.ts'
 import {
   ANSWER_MAX_CHARS, COMMAND_ID_MAX_CHARS, SUBMIT_MAX_CHARS, TaskService,
   type AnswerSnapshot, type RetrySnapshot, type StopAllSnapshot, type StopSnapshot, type TaskConfirmation, type TaskResult, type TaskTool,
@@ -25,6 +26,8 @@ export interface FrontControlHost {
   readonly userQuestions?: UserQuestionsService | null
   /** Upper bound on how long the owner has to answer a confirmation card; default 120 seconds. */
   readonly approvalTimeoutMs?: number
+  /** Live per-part health entries read by `superagent_status` (each part's state, detail and at). */
+  readonly health?: () => Readonly<Record<string, Health>>
 }
 
 /** One tool execution's trusted context from the host: the calling Agent (only the front), its signal and call id. */
@@ -129,7 +132,8 @@ const RetrySchema = z.object({
 
 const STATUS_DESCRIPTION = 'Read-only status of Superagent background work: paused state, executor load (running workers and queued tickets), '
   + 'open tickets (with stage, latest report, retry version, delivery error and the current Question: question_id/text/version/status), '
-  + 'and the 10 most recently ended tickets. Reads the live Store on each call; starts no polling and changes nothing. Pass command_id '
+  + 'the 10 most recently ended tickets, and the runtime health entries (for example worker, front and watchdog with its last tick). '
+  + 'Reads the live Store on each call; starts no polling and changes nothing. Pass command_id '
   + 'to also get that stop/stop_all command\'s current stopStatus (quiescence).'
 const INBOX_DESCRIPTION = 'Read-only inbox of the front window: the FrontBridge notice pointers (attention questions and status changes) with '
   + 'each entry revalidated against current Ticket/Question truth. Each entry has notice_id, revision, topic, ticket_id, question_id, '
@@ -173,8 +177,10 @@ function frontTools(ctx: Context, host: FrontControlHost, frontSessionId: string
       name: 'superagent_status', description: STATUS_DESCRIPTION, schema: StatusSchema,
       execute: async args => {
         const view = task.view()
+        const health = host.health?.()
         const commandId = typeof args.command_id === 'string' ? args.command_id : undefined
-        return commandId ? { ...view, stop_status: await task.stopStatus(commandId) } : view
+        const withHealth = health !== undefined ? { ...view, health } : view
+        return commandId ? { ...withHealth, stop_status: await task.stopStatus(commandId) } : withHealth
       },
     },
     {

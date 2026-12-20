@@ -335,7 +335,7 @@ export class Runtime extends Service implements SourceHost {
     }
     // Narrow Superagent controls for the conversation window only, all thin adapters over the single TaskService.
     this.disposers.push(installFrontControls(this.ctx, this.frontSessionId,
-      { taskService: this.taskService }))
+      { taskService: this.taskService, health: () => this.health }))
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
