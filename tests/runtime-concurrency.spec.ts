@@ -946,7 +946,12 @@ describe('the Executor\'s parts', () => {
     const biliReport = JSON.parse(reportRelay(biliTicket, { state: 'ready', summary: '已回复…回复原文：「x」', answers: 'tr9' })!.text)
     expect(biliReport).toMatchObject({ kind: 'worker_report', state: 'ready', delivery: 'not_sent', summary: '已回复…回复原文：「x」' })
     expect(biliReport).not.toHaveProperty('answer_to')
-    expect(biliReport.note).toContain('orchestrator_reply')
+    expect(biliReport.note).toContain('Call orchestrator_reply now')
+    // A dropped report (for example a duplicate fan-out ticket) has nothing to send: never tell the orchestrator to reply.
+    const dropped = JSON.parse(reportRelay(biliTicket, { state: 'dropped', summary: '重复 fanout，不重复回复；内部说明请勿发送。' })!.text)
+    expect(dropped).toMatchObject({ kind: 'worker_report', state: 'dropped', delivery: 'not_sent' })
+    expect(dropped.note).toContain('do not call orchestrator_reply')
+    expect(dropped.note).not.toContain('Call orchestrator_reply now')
   })
   it('tells the orchestrator to accept a trusted Bilibili DM and gives the worker its route/command facts', async () => {
     const meta = { channel: 'dm', route: 'owner', routeLabel: '主人', commands: 'allow', commandDetected: true, commandRisky: true,
