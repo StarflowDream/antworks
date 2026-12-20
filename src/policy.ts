@@ -99,32 +99,15 @@ export const ExecutorConfigSchema = z.object({
   blockedCommands: z.array(CommandNameSchema).default([]),
 }).strict()
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
-/**
- * Speculative execution (`rb-speculate` v1): off by default; only decisions whose matched rule is listed in `rules`,
- * whose Source is listed in `sources`, and whose would-accept draft meets the daily/per-run budget launch a read-only
- * preparation whose result lives in KV only. Adding this block does not change `policyVersion`.
- */
-export const SpeculateConfigSchema = z.object({
-  enabled: z.boolean().default(false),
-  rules: z.array(RuleIdSchema).default([]),
-  sources: z.array(z.string().regex(/^[a-z][a-z0-9-]*$/)).default([]),
-  maxPerDay: z.number().int().min(LIMITS.speculateMaxPerDay.min).max(LIMITS.speculateMaxPerDay.max).default(5),
-  maxConcurrent: z.number().int().min(LIMITS.speculateMaxConcurrent.min).max(LIMITS.speculateMaxConcurrent.max).default(1),
-  timeoutSeconds: z.number().int().min(LIMITS.speculateTimeoutSeconds.min).max(LIMITS.speculateTimeoutSeconds.max).default(90),
-}).strict()
-export type SpeculateConfig = z.infer<typeof SpeculateConfigSchema>
-/** Defaults used for speculator settings and for settings snapshots saved before the block existed. */
-export const SPECULATE_DEFAULTS: SpeculateConfig = SpeculateConfigSchema.parse({})
 export const SettingsSchema = z.object({
   paused: z.boolean().default(false),
   sources: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), SourceInstanceSchema).default({}),
   policy: PolicyConfigSchema.default(() => PolicyConfigSchema.parse({})),
   eval: EvalConfigSchema.default(() => EvalConfigSchema.parse({})),
   executor: ExecutorConfigSchema.default(() => ExecutorConfigSchema.parse({})),
-  speculate: SpeculateConfigSchema.default(() => SpeculateConfigSchema.parse({})),
 }).strict()
 export type Settings = z.infer<typeof SettingsSchema>
-export type SettingsBlock = 'policy' | 'eval' | 'executor' | 'speculate' | `source:${string}`
+export type SettingsBlock = 'policy' | 'eval' | 'executor' | `source:${string}`
 export type SettingsSave = SettingsBlock | 'pause'
 export type SettingsOrigin = 'panel' | 'tool' | 'sync'
 

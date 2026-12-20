@@ -99,22 +99,3 @@ it('records nothing for a pause that changes nothing, refuses a sync while setup
   vi.mocked(Setup.prototype.configured).mockRestore()
   expect(() => settings.block('source:x')).toThrow(new UserError('unknownBlock', { block: 'source:x' }))
 })
-
-it('exposes the speculate block (default off) in view/block, and lets only the panel change it', async () => {
-  h = await startRuntime()
-  const { settings, store } = h.runtime
-  expect(store.settings().speculate).toEqual({ enabled: false, rules: [], sources: [], maxPerDay: 5, maxConcurrent: 1, timeoutSeconds: 90 })
-  expect(settings.block('speculate')).toMatchObject({ block: 'speculate', revision: 0, value: store.settings().speculate })
-  expect(settings.view().speculate).toMatchObject({ revision: 0, value: store.settings().speculate })
-  const value = { enabled: true, rules: ['copy'], sources: ['local'], maxPerDay: 3, maxConcurrent: 1, timeoutSeconds: 45 }
-  await expect(settings.save('speculate', value, 0, 'tool')).rejects.toThrow(new UserError('panelOnlySpeculate'))
-  await expect(settings.save('speculate', value, 0, 'sync')).rejects.toThrow(new UserError('panelOnlySpeculate'))
-  expect(store.settings().speculate.enabled).toBe(false)
-  await settings.save('speculate', value, 0, 'panel')
-  expect(store.settings().speculate).toEqual(value)
-  expect(settings.block('speculate')).toMatchObject({ revision: 1, value })
-  expect(settings.view().speculate).toMatchObject({ revision: 1, value })
-  // Invalid shape is refused with a zod error and leaves the saved block untouched.
-  await expect(settings.save('speculate', { ...value, maxConcurrent: 0 }, 1, 'panel')).rejects.toThrow()
-  expect(store.settings().speculate).toEqual(value)
-})

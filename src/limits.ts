@@ -8,7 +8,4 @@ export const LIMITS = {
   promptMaxChars: { min: 1000, max: 1_000_000 },
   admissionContextMaxPages: { min: 1, max: 100 },
   admissionContextTimeoutMs: { min: 1, max: 90_000 },
-  speculateMaxPerDay: { min: 0, max: 1000 },
-  speculateMaxConcurrent: { min: 1, max: 8 },
-  speculateTimeoutSeconds: { min: 5, max: 3600 },
 } as const

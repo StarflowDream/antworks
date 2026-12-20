@@ -347,16 +347,6 @@ export class Store implements Repositories {
     get: (id: string): Decision | undefined => { const row = this.db.prepare('SELECT value FROM decision WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Decision : undefined },
     save: (decision: Decision): void => { this.db.prepare('INSERT INTO decision VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, thread=excluded.thread').run(decision.id, decision.threadKey, JSON.stringify(decision)) },
     byThread: (threadKeyValue: string): Decision[] => this.db.prepare('SELECT value FROM decision WHERE thread=? ORDER BY rowid').all(threadKeyValue).map(row => JSON.parse(String(row.value)) as Decision),
-    /** Decisions recorded after SQLite rowid `rowid`, oldest first, for a durable incremental cursor (Speculator only reads). */
-    after: (rowid: number, limit = 200): { rowid: number; decision: Decision }[] => this.db.prepare('SELECT rowid AS rowid, value FROM decision WHERE rowid > ? ORDER BY rowid ASC LIMIT ?')
-      .all(rowid, limit).map(row => ({ rowid: Number(row.rowid), decision: JSON.parse(String(row.value)) as Decision })),
-    /** Highest decision rowid, or 0 when none exist. */
-    maxRowid: (): number => Number((this.db.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM decision').get() as { m?: number } | undefined)?.m ?? 0),
-    /** The first accept Decision on a thread recorded after `rowid`, if any (Speculator's useful-draft check). */
-    acceptedAfter: (threadKeyValue: string, rowid: number): Decision | undefined => {
-      const row = this.db.prepare("SELECT value FROM decision WHERE thread=? AND rowid > ? AND value ->> '$.kind' = 'accept' ORDER BY rowid LIMIT 1").get(threadKeyValue, rowid)
-      return row ? JSON.parse(String(row.value)) as Decision : undefined
-    },
   }
   /** Read-only queries for management views, orchestrator tools, and source polling (see `storeReads`). */
   readonly read: ReturnType<typeof storeReads>
