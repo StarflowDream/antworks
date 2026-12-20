@@ -46,6 +46,7 @@ import { Sessions } from './sessions.ts'
 import { FrontBridge, type FrontBridgeAdapter, type FrontTarget } from './front-bridge.ts'
 import { Watchdog } from './watchdog.ts'
 import { Recall, liveRecallSink, searchTicketRecall } from './recall.ts'
+import { Speculator, prefetchRunner } from './speculate.ts'
 import { SkillPolicy, installSkillAllowlist, pluginRootFromModule, type SkillsRegistryLike } from '../local/roles/skills.ts'
 import { installFrontPolicy } from './front-policy.ts'
 import { installFrontControls } from './front-controls.ts'
@@ -126,6 +127,8 @@ export class Runtime extends Service implements SourceHost {
   readonly watchdog: Watchdog
   /** Ticket recall v1: concludes completed/merged tickets into Honeykeep long-term memory and retries failed writes. */
   readonly recall: Recall
+  /** Speculative read-only preparation (`rb-speculate` v1): KV-only drafts for would-accept ignored Decisions; never wakes the front window. */
+  readonly speculate: Speculator
   /** The single control/query implementation shared by the front window tools, HTTP routes and dispatcher tools. */
   readonly taskService: TaskService
   readonly settings: Settings
@@ -245,6 +248,11 @@ export class Runtime extends Service implements SourceHost {
         sink: liveRecallSink(), configured: () => setup.configured(), closing: () => this.closing(), now: () => Date.now(),
         logger: (message, error) => ctx.logger.warn('dsh-superagent recall: %s%s', message, error !== undefined ? ` (${String(error)})` : ''),
       })
+      this.speculate = new Speculator({
+        store, health: board.claim('speculate', { state: 'starting', detail: 'Speculator has not observed yet', at: now() }),
+        runner: prefetchRunner(store), configured: () => setup.configured(), closing: () => this.closing(), now: () => Date.now(),
+        logger: (message, error) => ctx.logger.warn('dsh-superagent speculate: %s%s', message, error !== undefined ? ` (${String(error)})` : ''),
+      })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(orchestratorSessionId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
@@ -343,7 +351,7 @@ export class Runtime extends Service implements SourceHost {
     }
     // Narrow Superagent controls for the conversation window only, all thin adapters over the single TaskService.
     this.disposers.push(installFrontControls(this.ctx, this.frontSessionId,
-      { taskService: this.taskService, health: () => this.health }))
+      { taskService: this.taskService, health: () => this.health, speculate: () => this.speculate.status() }))
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
@@ -360,6 +368,7 @@ export class Runtime extends Service implements SourceHost {
     this.bridge.start()
     this.watchdog.start()
     this.recall.start()
+    this.speculate.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   private httpHost(): HttpHost {
@@ -378,12 +387,13 @@ export class Runtime extends Service implements SourceHost {
   private async shutdown(): Promise<void> {
     this.closingFlag = true; const passes = this.passes.stop(); const bridgeStopping = this.bridge.stop(); const watchdogStopping = this.watchdog.stop()
     const recallStopping = this.recall.stop(); this.stopped.abort()
+    const speculateStopping = this.speculate.stop()
     try {
       this.assessor.stop()
       const ids = [this.orchestratorSessionId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
-      await Promise.allSettled([passes, this.effects.drain(), bridgeStopping, watchdogStopping, recallStopping, ...agents.map(agent => agent.whenIdle())])
+      await Promise.allSettled([passes, this.effects.drain(), bridgeStopping, watchdogStopping, recallStopping, speculateStopping, ...agents.map(agent => agent.whenIdle())])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await this.executor.shutdown()
       this.executor.dispose()

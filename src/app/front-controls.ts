@@ -14,6 +14,7 @@ import { z } from 'zod'
 import { FRONT_CONSUMER } from './front-bridge.ts'
 import { askOwnerApproval, type ApprovalPrompt, type UserQuestionsService } from './front-confirm.ts'
 import type { Health } from '../sources/host.ts'
+import type { SpeculateStatus } from './speculate.ts'
 import {
   ANSWER_MAX_CHARS, COMMAND_ID_MAX_CHARS, SUBMIT_MAX_CHARS, TaskService,
   type AnswerSnapshot, type RetrySnapshot, type StopAllSnapshot, type StopSnapshot, type TaskConfirmation, type TaskResult, type TaskTool,
@@ -28,6 +29,8 @@ export interface FrontControlHost {
   readonly approvalTimeoutMs?: number
   /** Live per-part health entries read by `superagent_status` (each part's state, detail and at). */
   readonly health?: () => Readonly<Record<string, Health>>
+  /** Speculator counters (KV-only): launched/useful/discarded/failed/active, discarded_rate and breaker state. */
+  readonly speculate?: () => SpeculateStatus
 }
 
 /** One tool execution's trusted context from the host: the calling Agent (only the front), its signal and call id. */
@@ -133,6 +136,7 @@ const RetrySchema = z.object({
 const STATUS_DESCRIPTION = 'Read-only status of Superagent background work: paused state, executor load (running workers and queued tickets), '
   + 'open tickets (with stage, latest report, retry version, delivery error and the current Question: question_id/text/version/status), '
   + 'the 10 most recently ended tickets, and the runtime health entries (for example worker, front and watchdog with its last tick). '
+  + 'Also carries speculate: the KV-only speculative-preparation counters (launched/useful/discarded/failed/active, discarded_rate, breaker). '
   + 'Reads the live Store on each call; starts no polling and changes nothing. Pass command_id '
   + 'to also get that stop/stop_all command\'s current stopStatus (quiescence).'
 const INBOX_DESCRIPTION = 'Read-only inbox of the front window: the FrontBridge notice pointers (attention questions and status changes) with '
@@ -178,8 +182,9 @@ function frontTools(ctx: Context, host: FrontControlHost, frontSessionId: string
       execute: async args => {
         const view = task.view()
         const health = host.health?.()
+        const speculate = host.speculate?.()
         const commandId = typeof args.command_id === 'string' ? args.command_id : undefined
-        const withHealth = health !== undefined ? { ...view, health } : view
+        const withHealth = { ...view, ...(speculate !== undefined ? { speculate } : {}), ...(health !== undefined ? { health } : {}) }
         return commandId ? { ...withHealth, stop_status: await task.stopStatus(commandId) } : withHealth
       },
     },

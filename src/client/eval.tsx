@@ -220,6 +220,50 @@ export function EvalSettings({ version }: { version?: string | undefined }) {
   return <div className="dt-form">
     <PolicyBlock />
     <EvalBlock />
-    <ConfigHistory blocks={['policy', 'eval']} versions {...version ? { focus: version } : {}} />
+    <SpeculateBlock />
+    <ConfigHistory blocks={['policy', 'eval', 'speculate']} versions {...version ? { focus: version } : {}} />
   </div>
+}
+
+function SpeculateBlock() {
+  const { t } = usePanel()
+  const block = useSettings().settings.blocks.speculate
+  const saved = { ...block.value, rules: block.value.rules.join(' '), sources: block.value.sources.join(' '),
+    maxPerDay: String(block.value.maxPerDay), maxConcurrent: String(block.value.maxConcurrent), timeoutSeconds: String(block.value.timeoutSeconds) }
+  const draft = useBlockDraft('speculate', saved, block.revision, value => ({
+    enabled: value.enabled,
+    rules: value.rules.split(/[\s,]+/).filter(Boolean),
+    sources: value.sources.split(/[\s,]+/).filter(Boolean),
+    maxPerDay: numberOf(value.maxPerDay), maxConcurrent: numberOf(value.maxConcurrent), timeoutSeconds: numberOf(value.timeoutSeconds),
+  }))
+  const value = draft.value
+  const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
+  return <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}>
+    <Fields disabled={draft.busy}>
+      <h2 className="dt-block-title">{t('speculateSettings')}<InfoTip text={t('speculateIntro')} /></h2>
+      <div className="dt-switch-row">
+        <div className="dt-field-head">{t('speculateEnabled')}<InfoTip text={t('speculateEnabledHint')} /></div>
+        <Switch checked={value.enabled} onChange={enabled => edit({ enabled })} label={t('speculateEnabled')} />
+      </div>
+      <Field label={t('speculateRules')} hint={t('speculateRulesHint')}>
+        <Input className="dt-mono" value={value.rules} spellCheck={false} onChange={event => edit({ rules: event.target.value })} />
+      </Field>
+      <Field label={t('speculateSources')} hint={t('speculateSourcesHint')}>
+        <Input className="dt-mono" value={value.sources} spellCheck={false} onChange={event => edit({ sources: event.target.value })} />
+      </Field>
+      <Field label={t('speculateMaxPerDay')} hint={t('speculateMaxPerDayHint')}>
+        <Input type="number" min={LIMITS.speculateMaxPerDay.min} max={LIMITS.speculateMaxPerDay.max} required value={value.maxPerDay}
+          onChange={event => edit({ maxPerDay: event.target.value })} />
+      </Field>
+      <Field label={t('speculateMaxConcurrent')} hint={t('speculateMaxConcurrentHint')}>
+        <Input type="number" min={LIMITS.speculateMaxConcurrent.min} max={LIMITS.speculateMaxConcurrent.max} required
+          value={value.maxConcurrent} onChange={event => edit({ maxConcurrent: event.target.value })} />
+      </Field>
+      <Field label={t('speculateTimeoutSeconds')} hint={t('speculateTimeoutHint')}>
+        <Input type="number" min={LIMITS.speculateTimeoutSeconds.min} max={LIMITS.speculateTimeoutSeconds.max} required
+          value={value.timeoutSeconds} onChange={event => edit({ timeoutSeconds: event.target.value })} />
+      </Field>
+    </Fields>
+    <SaveBar {...draft} onDiscard={draft.discard} />
+  </form>
 }

@@ -282,6 +282,7 @@ describe('settings migration', () => {
       policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } } },
       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
       executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] },
+      speculate: { enabled: false, rules: [], sources: [], maxPerDay: 5, maxConcurrent: 1, timeoutSeconds: 90 },
     })
     expect(migrateSettings(migrated)).toEqual(migrated)
   })
@@ -299,6 +300,26 @@ it('renames the variables a stored prepare command reads from earlier project na
 it('reads a stored GitHub Source configuration that names a merge account without it', () => {
   const settings = SettingsSchema.parse(migrateSettings({ sources: { github: { enabled: true, config: { repository: 'acme/widgets', cli: 'gh-agent', mergeCli: 'gh-merge-account', pollSeconds: 120 } } } }))
   expect(settings.sources.github!.config).toEqual({ repository: 'acme/widgets', cli: 'gh-agent', pollSeconds: 120 })
+})
+
+it('defaults the speculate block off and fills it for settings saved before the block existed, without changing policyVersion', () => {
+  const defaults = { enabled: false, rules: [], sources: [], maxPerDay: 5, maxConcurrent: 1, timeoutSeconds: 90 }
+  expect(SettingsSchema.parse({}).speculate).toEqual(defaults)
+  // Legacy settings: the five older blocks only, no `speculate`.
+  const old = { paused: false, sources: {}, policy: SettingsSchema.parse({}).policy,
+    eval: { mode: 'observe', timeoutSeconds: 120, model: null }, executor: { model: null, maxWorkers: 3, directory: '', prepare: '', blockedCommands: [] } }
+  const parsed = SettingsSchema.parse(old)
+  expect(parsed.speculate).toEqual(defaults)
+  expect(SettingsSchema.parse(migrateSettings(old)).speculate).toEqual(defaults)
+  // Speculation is not part of work authorization: changing it never invalidates a Mandate.
+  const on = SettingsSchema.parse({ ...parsed, speculate: { enabled: true, rules: ['copy'], sources: ['feishu'], maxPerDay: 2, maxConcurrent: 2, timeoutSeconds: 30 } })
+  expect(policyVersion(on)).toBe(policyVersion(parsed))
+  // Strict validation of the block itself.
+  expect(() => SettingsSchema.parse({ speculate: { enabled: 'yes' } })).toThrow()
+  expect(() => SettingsSchema.parse({ speculate: { enabled: true, rules: ['bad rule id!'] } })).toThrow()
+  expect(() => SettingsSchema.parse({ speculate: { enabled: true, maxPerDay: -1 } })).toThrow()
+  expect(() => SettingsSchema.parse({ speculate: { enabled: true, timeoutSeconds: 1 } })).toThrow()
+  expect(() => SettingsSchema.parse({ speculate: { enabled: true, unknown: 1 } })).toThrow()
 })
 
 describe('assessment outcomes', () => {

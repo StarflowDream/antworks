@@ -3,6 +3,7 @@
  * Readers and writers refer to a record by its entry here so each key is spelled once with its value type.
  */
 import type { PromptVersion } from './app/prompts.ts'
+import type { SpeculateCircuit, SpeculateJob, SpeculateQuota, SpeculateStats } from './app/speculate.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
@@ -38,6 +39,12 @@ export const KV = {
     recallCursor: record<number>('recall-cursor'), recallDone: record<string[]>('recall-done'), recallLastWriteAt: record<string>('recall-last-write-at') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
+  /**
+   * Speculator (`rb-speculate` v1) owns only these KV records: one job per decision id, its counters, the decision rowid
+   * cursor, the per-local-day launch quota and the breaker state. It never writes tickets, flow facts, notices or outbox.
+   */
+  speculate: { job: family<SpeculateJob, [decisionId: string]>('speculate:job:'), stats: record<SpeculateStats>('speculate:stats'),
+    cursor: record<number>('speculate:cursor'), quota: record<SpeculateQuota>('speculate:quota'), circuit: record<SpeculateCircuit>('speculate:circuit') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },
