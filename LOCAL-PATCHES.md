@@ -222,3 +222,49 @@
 | `tests/bundle-patch.spec.ts`（M） | T 官方测试 | `excludedSkills` 期望加 `dsh-upgrade-plugin`；注释改为“二道黑名单，非 allowlist” |
 | `package.json`（M） | 打包清单 | `files` 加 `local-skills` 与 `local-skills.manifest.json` |
 | `docs/006`、`docs/005`、`docs/007`、`SETUP.md`（M） | 文档 | P4a 角色/技能/CUA 口径、部署校验、health、Modules/Tests 表登记；修正 006 中前台 CUA 旧 guard 表述；标注真机 S7/S8 待验 |
+
+
+---
+
+## 8. 2026-12-20 定稿补充：`f05e17e..5f4386c` 的本地改动登记（P4a 落地 → P4b/P5/P6）
+
+> 采集时点：2026-12-20 18:45（Asia/Shanghai），分支 `refactor/superagent-two-layer-20261219` @ `5f4386c`（工作树干净）。依据：`git log --oneline f05e17e..HEAD`（23 个提交）与 `git diff --name-status f05e17e..HEAD`；对官方基线 `e27cc1e` 的总差异为 232 个路径（`git diff --name-status e27cc1e..HEAD`）。§7 标题所写「P4a 未 build/deploy/提交」已过时：P4a 实际以 `d003d70`/`d257dbc` 提交，之后 S8 真机通过（`5ca4940`、`8a989a8`）；本节为后续增量登记，旧 §1–§7 保留作历史对账底稿。
+>
+> 归属口径沿用图例：U = 留在上游文件的薄 seam/核心扩展（升级需重放）；L = 本地业务/扩展边界；T = 测试/文档/构建。**`LOCAL-PATCHES.md` 是唯一差异清单**：升级时以 `git diff --name-status <upstream>..HEAD` 与本节 + §1–§7 联合核对；未登记的官方路径改动视为 CI fail。
+
+### 8.1 提交序列（f05e17e 之后）
+
+| 提交 | 主题 | 归属要点 |
+|---|---|---|
+| `d003d70`、`d257dbc`、`5ca4940`、`8a989a8` | P4a 技能/角色矩阵落地、dsh-doc 路径修正、worker 本地 todo_write、S8 文档 | L（`src/local/roles/*`、`local-skills/**`）+ U 薄 patch（`cordis.patch.yml`、`runtime.ts`、`sessions.ts`） |
+| `fa126f6`、`08dd1da`、`c51907c`、`23019af`、`91f5a75`、`d859a59` | 统一 B 站 Source/Bili Outbox、首轮 seed 守卫、M3 可信私信成票/自然回复/一次性风险确认与修复 | L 业务（`src/sources/bili*.ts`、`src/app/bili-outbox.ts`）+ 少量 U seam（`sources/host.ts`、`app/outbox.ts`、`app/runtime.ts`、`client/*`、`prompts/*`） |
+| `313af1b` | P4b：只读 transcript 查看器、面板 note 表单、源卫生（删旧环境变量/`masterSessionId`/`masterId` HTTP 别名/客户端 `openSession` 管道、修 local outbox re 根） | L（`app/transcript.ts`、`client/ticket.tsx`）+ U seam；**旧别名退役已完成** |
+| `79b0113`、`3aaa8e6`、`8e95f65` | 回滚脚本 `rollback-local.mjs`、Watchdog v1 接线、`superagent_status.health` | L（watchdog 业务）+ T/L 脚本 + U 接线点（`core/model.ts` 的 flow kind、`app/runtime.ts`、`app/front-bridge.ts`） |
+| `648b191`、`1db06fd` | CUA 按窗口审批语义文档；结束工单状态通知不再提示停票/答复 | 文档 + L（front-bridge 文案/投影） |
+| `6ac6b16` | Recall v1：完工记忆写入 Honeykeep 与 `recall/<query>` 资源 | L（`app/recall.ts`、`app/resources.ts`、`runtime.ts`、`kv.ts`） |
+| `a8fe098`、`cb65a00`、`b1a0b7d` | 验收矩阵/运维节、Speculate 设计、Speculator v1（默认关闭、确定性只读预取、KV/TTL/配额/熔断、面板设置块） | L（`app/speculate.ts`、`stores`/settings/policy/client 扩展、tests） |
+| `800b381`、`5f4386c` | Watchdog v2（progress-stalled/repeated-failure/question-reminder + FrontBridge 存活判定）；验收矩阵更新与旧 `_scratch` 值守退役记录 | L（`src/watchdog.ts`、`app/watchdog.ts`、`app/front-bridge.ts`）+ 文档 |
+
+### 8.2 变更路径登记（f05e17e..5f4386c，按目录组）
+
+| 路径组（均已在本区间改动/新增） | 归属 | 改动摘要 / 升级策略 |
+|---|---|---|
+| `docs/005-panel.md`、`docs/006-deployment.md`、`docs/007-architecture.md`、`docs/009-bili-unified-v15.md`、`docs/SUPERAGENT-REFACTOR-ACCEPTANCE-20261220.md`、`docs/SUPERAGENT-SPECULATE-DESIGN-20261220.md`、`ANTWORKS.md`、`SETUP.md`、`examples/profile.cordis.patch.yml`、`package.json`、`cordis.patch.yml`、`prompts/dispatch.md`、`prompts/work.md`、`tsdown.config.ts`、`vitest.config.ts` | T/U/L 文档与构建 | 文档/面板/提示词/部署配置随阶段更新；`package.json` 加 local-skills 与 manifest 文件清单；`tsdown`/`vitest` 配置扩展；升级时保留本地配置键（`worker_kind`、skills allowlist、todo reminder、speculate 默认关）并重放 |
+| `scripts/deploy-local.mjs`、`scripts/deploy-local.test.mjs`、`scripts/rollback-local.mjs`、`scripts/rollback-local.test.mjs` | L 运维脚本 | 部署三副本 sha/备份/manifest 校验/local-skills 校验；回滚从备份恢复两目标并保留 extras；升级后重跑 `node --test scripts/deploy-local.test.mjs scripts/rollback-local.test.mjs` |
+| `src/local/roles/matrix.ts`、`src/local/roles/skills.ts` | L 本地业务 | 角色工具/技能矩阵与 dsh-doc allowlist；升级时重验宿主 preset/tool API 并重跑 `tests/local/p4a-roles-skills.spec.ts`、`tests/bundle-patch.spec.ts` |
+| `local-skills/dsh-doc/**`（44 文件）、`local-skills.manifest.json` | L 随包资源 | 从桌面宿主 `0.3.0-rc.4` 提取的 dsh-doc 技能树（treeSha256 `e6dff3a4…`）；升级用 `--write-skills-manifest` 重钉，不得手改单个文件 |
+| `src/core/errors.ts`、`src/core/model.ts`、`src/kv.ts`、`src/limits.ts`、`src/policy.ts`、`src/executor/dsh.ts` | U 核心 seam | 新增错误码、flow/question/watchdog 模型、KV 键、limits、policy 的 speculate 设置块与 preset 解析；升级按语义重放并跑 core/policy/limits/executor 测试 |
+| `src/sources/bili-api.ts`、`src/sources/bili-comments.ts`、`src/sources/bili-dm.ts`、`src/sources/bili-control.ts`、`src/sources/bili-routing.ts`、`src/sources/bili.ts`、`src/sources/host.ts`、`src/sources/local.ts` | L 业务 + U seam | 统一 B 站源（评论/私信托管、Bili Outbox、首轮 seed、M3 私信）；`host.ts`/`local.ts` 为宿主接口与本地信箱适配 seam。旧 `bili-comments`/`bili-dm` 文件仅作兼容导出与凭据/发送复用，保留；升级后跑 `tests/bili.spec.ts`、`bili-comments.spec.ts`、`bili-dm.spec.ts`、`sources.spec.ts`、`local.spec.ts` |
+| `src/app/api.ts`、`src/app/front-bridge.ts`、`src/app/front-controls.ts`、`src/app/front-policy.ts`、`src/app/http.ts`、`src/app/links.ts`、`src/app/master-session.ts`、`src/app/notices.ts`、`src/app/outbox.ts`、`src/app/resources.ts`、`src/app/runtime.ts`、`src/app/sessions.ts`、`src/app/settings-history.ts`、`src/app/settings.ts`、`src/app/source-context.ts`、`src/app/store.ts`、`src/app/tools/executor.ts`、`src/app/views/settings.ts` | U 接线点 + L 业务混合 | FrontBridge 为唯一 front 通知/唤醒出口；TaskService/HTTP/面板工具薄接；settings/policy 加 speculate 块与历史；runtime 启停 Watchdog/Recall/Speculator；source-context/links 指向统一 bili；升级逐文件保留本地语义、重放对应 tests（front-bridge/front-controls/front-policy/runtime/settings/http/links 等） |
+| `src/app/bili-outbox.ts`、`src/app/recall.ts`、`src/app/speculate.ts`、`src/app/transcript.ts`、`src/app/watchdog.ts`、`src/app/tools/todo.ts` | L 本地业务（新增） | 四个本地 effect（B 站出站、Recall、Speculator、Watchdog）与 transcript 只读、worker todo_write；升级保留为独立本地模块，依赖的宿主 API 变了只改接线并在上表登记 |
+| `src/watchdog.ts` | L 本地业务（原已存在，v1/v2 扩展） | 纯函数扫描：eval-overdue/assignment-not-started/worker-stuck/delivery-error/question-waiting/worker-lost/progress-stalled/repeated-failure/question-reminder；无副作用、零自动恢复 |
+| `src/client/api.ts`、`src/client/app.tsx`、`src/client/eval.tsx`、`src/client/index.tsx`、`src/client/locales.ts`、`src/client/provider.tsx`、`src/client/ticket.tsx` | L 面板业务 + U 薄接 | 只读 transcript/note 表单/重试等面板入口、speculate 设置 UI、locales；升级按 client 测试重放 |
+| `tests/bili.spec.ts`、`tests/recall.spec.ts`、`tests/speculate.spec.ts`、`tests/transcript.spec.ts`、`tests/watchdog-effect.spec.ts`、`tests/watchdog-flow.spec.ts`、`tests/watchdog-v2.spec.ts`、`tests/watchdog-v2-flow.spec.ts`、`tests/local/p4a-roles-skills.spec.ts`、`tests/local/todo-write-tool.spec.ts`、`tests/fixtures/honeykeep-env.ts` | T 新增测试 | 统一 B 站、Recall、Speculate、transcript、Watchdog v1/v2、P4a 角色技能与 todo_write；`honeykeep-env.ts` 为 vitest setup 隔离测试记忆库 |
+| `tests/bundle-patch.spec.ts`、`tests/client.spec.tsx`、`tests/deployment.spec.ts`、`tests/fixtures/host.ts`、`tests/fixtures/panel-server.ts`、`tests/fixtures/panel.tsx`、`tests/followups.spec.ts`、`tests/front-bridge.spec.ts`、`tests/front-controls.spec.ts`、`tests/front-wake.spec.ts`、`tests/health.spec.ts`、`tests/http.spec.ts`、`tests/local.spec.ts`、`tests/master-session.spec.ts`、`tests/model-surface.spec.ts`、`tests/panel-execution.spec.tsx`、`tests/policy.spec.ts`、`tests/queue.spec.ts`、`tests/runtime-concurrency.spec.ts`、`tests/runtime.spec.ts`、`tests/settings.spec.ts`、`tests/task-service.spec.ts`、`tests/tools.spec.ts`、`tests/watchdog.spec.ts` | T 回归测试改动 | 随新契约/新设置/新工具面同步的官方及本地测试；升级冲突时以测试语义为准重放 |
+
+### 8.3 定稿结论与未迁出项
+
+- **一次性桥/旧别名**：`DSH_SUPERAGENT_LOCAL_ALLOWED`、`DSH_SUPERAGENT_MASTER_SESSION_ID`、HTTP `masterId`、`masterSessionId` 配置键、客户端 `openSession` 管道已在 `313af1b` 移除（`tests/master-session.spec.ts`、`tests/local.spec.ts` 断言忽略/拒绝）；`KV.runtime.masterId` 的旧存储键按 §1.2 保留用于兼容已有 DB，不是对外别名。`_scratch/superagent` 旧 watchdog/verifier 常驻与 `self/brief.mjs` 旧 watchdog-run 桥已在 2026-12-20 18:44 退役（详见 `default-workspace/docs/SUPERAGENT-REFACTOR-STATUS-20261219.md` §45）；旧脚本保留在 `_scratch` 供手工用，不再有自动调用者。
+- **剩余本地化边界债**：`src/app/runtime.ts` 仍是 U 核心 + L 安装点混合（DESIGN §6 目标把 `install*` 调用迁出）；`src/app/sessions.ts`、`src/app/http.ts`、`src/app/front-controls.ts` 仍是较厚的 U patch；`src/sources/bili-comments.ts`/`bili-dm.ts` 仍旧兼容模块（发送/凭据函数被统一源复用），未删除。这些属于已登记的「保留/后续迁出」项，不是未登记改动。
+- **已明确不做/另立决定**：Watchdog 的语义偏离评估与 Phase 2 自动恢复、Speculator 真 LLM 只读 runner 与 live 显式开启验收、GitHub 第二账号三仓 e2e、B 站 M3 等真实外部消息触发的盲区（见 `docs/SUPERAGENT-REFACTOR-ACCEPTANCE-20261220.md` 与 STATUS §44–§45）。
+- **测试基线**：最新 lead 复跑 `tsc --noEmit` exit 0；`vitest run --maxWorkers=2` → 82 passed | 1 skipped files，1513 passed | 18 skipped（2026-12-20 18:19）；此后只有文档与 `docs/acceptance` 更新，另跑 `tests/docs.spec.ts` 6/6。
