@@ -119,7 +119,7 @@ export function biliDmTrigger(uid: string, row: BiliDmMessage, config: BiliRoute
     threads: [{ source: SOURCE, id: `dm:${uid}` }],
     actor: { source: SOURCE, id: String(uid) },
     human: true, addressed: 'direct', at, text: 'B站私信 · uid ' + uid + '：' + text,
-    channel: { source: SOURCE, thread: `${SOURCE}:dm:${uid}`, address: { kind: 'dm', uid: String(uid) } },
+    channel: { source: SOURCE, thread: `${SOURCE}:dm:${uid}`, address: { kind: 'dm', uid: String(uid), inbound_event_id: id } },
     meta: {
       channel: 'dm', uid: String(uid), key: row.key, msgKey: row.key, ts: row.ts, kind: row.kind, text, at, from: String(uid),
       route: policy.sender, routeLabel: policy.label, notice: policy.notice, autoReply: policy.autoReply, commands: policy.commands,

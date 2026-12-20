@@ -13,7 +13,7 @@ import { key, threadKey } from '../src/core/index.ts'
 import { Store } from '../src/app/store.ts'
 import { Effects } from '../src/app/effects.ts'
 import { Outbox } from '../src/app/outbox.ts'
-import { BiliOutbox } from '../src/app/bili-outbox.ts'
+import { BiliOutbox, biliOutboxRecordId, deriveBiliInbound } from '../src/app/bili-outbox.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import type { Commands } from '../src/infra/commands.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -242,6 +242,23 @@ describe('bili SourceKind mapping and poll loop', () => {
       url: `https://message.bilibili.com/#/whisper/mid${OWNER}`,
       label: { zh: 'B站私信 · UID ' + OWNER, en: 'Bilibili DM · UID ' + OWNER },
     })
+  })
+
+  it('puts the DM message event id on the Trigger channel so two DMs from one uid get distinct outbound ids', () => {
+    const config = CONFIG()
+    const first = biliDmTrigger(OWNER, { key: 'k-a', ts: 1797400000, fromMe: false, fromUid: OWNER, text: '第一句', kind: 1 }, config)!
+    const second = biliDmTrigger(OWNER, { key: 'k-b', ts: 1797400001, fromMe: false, fromUid: OWNER, text: '第二句', kind: 1 }, config)!
+    expect(first.channel).toMatchObject({ address: { kind: 'dm', uid: OWNER, inbound_event_id: `dm:${OWNER}:k-a` } })
+    expect(second.channel).toMatchObject({ address: { kind: 'dm', uid: OWNER, inbound_event_id: `dm:${OWNER}:k-b` } })
+    // The engine's ack id is ack:<trigger.id> (hashed) — the channel address must carry the message-level inbound
+    // id, otherwise both triggers derive the same thread-level 'dm:<uid>' and collide in the Bili Outbox.
+    const inboundA = deriveBiliInbound({ id: `ack:${first.id}`, channel: first.channel! })
+    const inboundB = deriveBiliInbound({ id: `ack:${second.id}`, channel: second.channel! })
+    expect(inboundA).toBe(`dm:${OWNER}:k-a`)
+    expect(inboundB).toBe(`dm:${OWNER}:k-b`)
+    const idA = biliOutboxRecordId({ purpose: 'auto_dm_reply', channel: { kind: 'dm', uid: OWNER }, text: '收到', inboundEventId: inboundA, replyKind: 'acknowledgement' })
+    const idB = biliOutboxRecordId({ purpose: 'auto_dm_reply', channel: { kind: 'dm', uid: OWNER }, text: '收到', inboundEventId: inboundB, replyKind: 'acknowledgement' })
+    expect(idA).not.toBe(idB)
   })
 
   it('first poll seeds both channels; later polls emit only unseen comments and classified DMs with notice/auto-reply routing', async () => {
