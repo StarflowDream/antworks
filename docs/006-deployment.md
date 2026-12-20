@@ -350,3 +350,21 @@ Existing Sessions are not migrated. `origin` is durable `SessionHeader` metadata
 - **按应用审批按窗口记住**：主人查明，一次性的应用访问审批记住的范围是**窗口**，不是全局。前台对话窗（`frontSessionId`，本窗口）允许过 `哔哩哔哩.exe` 之后，该窗口再 `cua.getApp(...)` 约 2.1s 无卡直接成功（不用一直允许）；换一个窗口不继承这份授权。
 - 所以 worker / 子代理窗口的 `cua.getApp` 拿不到前窗的授权，而它们请求审批时没有可点的界面、没人应答，结果是 `APP_ACCESS_TIMED_OUT`（未授权，fail-closed）；隐藏调度窗（orchestrator）本来就不提供 CUA 工具（`forbidCua`/`hideCuaPrompt`）。这是宿主策略的预期结果，不是缺陷：**该 B 站应用实际只有前台对话窗这个窗口可以操作**。
 - 对角色矩阵的含义：`engineer`/`research` worker 与子代理保留 `cua_run_code` 工具面（宿主 CUA 自己的按应用审批仍在），但按上述按窗口策略，未获该窗口批准的应用请求都会超时未授权；需要 CUA 操作外部应用时由前台对话窗来做。
+
+## 部署与回滚操作（本机，2026-12-20 实测）
+
+### 构建 + 部署（本机三副本）
+1. 构建：`node node_modules/tsdown/dist/run.mjs`（`pnpm test`/`pnpm build` 偶尔被 pnpm 依赖检查的 EPERM 拦住时，直接用它、`node node_modules/typescript/bin/tsc --noEmit`、`node node_modules/vitest/vitest.mjs run`）。
+2. 写副本：`node scripts/deploy-local.mjs --deploy --no-build`。先备份到 `default-workspace/_backup/deploy-YYYYMMDD-HHMMSS/`（两目标写前文件 + `manifest.json`），再写 `~/.dsh/plugins-src/dsh-superagent-0.1.0-20261216` 与 `~/.dsh/profiles/desktop/node_modules/dsh-superagent`，并核对 repo / 两 live 三处同清单 sha 一致。脚本**不**调 `plugin_manager`、不重启。
+3. 热重载：`plugin_manager set_plugin include:dsh-superagent enabled:false` 再 `enabled:true`（两次 `applied` 即可）。
+   - 若报 `HMR transactions cannot be nested`：该回合的异步上下文继承了一次 HMR 事务（例如回合由 FrontBridge digest/wake 的定时器唤醒），DSH 的 `Hmr.runExclusive` 会拒绝嵌套；换一个由真实用户消息启动的回合再调通常即成功（15:36 实测）。
+   - 仍失败时的标准重启：先 `node self/windows-busy.mjs`（exit 0 才可），再 `schtasks /run /tn "DSH Desktop App Restart"`；宿主重起后 `DSH_WEB_URL` 会变，会话自动重连。
+4. 核对：`superagent_status` 返回的 `health`（runtime/skills/front/relay/notice/launch/delivery/watchdog/recall/assessment/reply/evals/models/local/github/bili）应 ready；live `lib/index.js` sha256 与部署脚本打印值、repo `lib/index.js` 一致。重载后 `watchdog` 先 `starting`，60s 内首 tick 后 `ready`（detail 含 last tick）；`recall` 15s tick 后 `ready`。
+
+### 回滚
+`node scripts/rollback-local.mjs <backup-dir> [--apply]`（默认 dry-run）：
+- 读 `<backup-dir>/manifest.json`，校验备份逐文件 sha256；列出两目标「要还原 / 不变 / 多余（将移出）」的受管文件（`lib/`、`prompts/`、`local-skills/`、`cordis.patch.yml`、`package.json`、`local-skills.manifest.json`）。
+- `--apply`：写回还原文件（临时文件+rename）；目标里**不在备份中**的受管文件移到 `<backup-dir>/rollback-extras/<key>/`（不删除）；写完逐文件 sha 复核；不调 `plugin_manager`。
+- 回滚后同样 `plugin_manager` 关→开热重载，并用 `superagent_status.health` 核对（`watchdog` 新起 starting→ready）。
+- **2026-12-20 15:36–15:41 live 演练**：`_backup/deploy-20261220-151318 --apply` → live `index.js` 从 `e82cc44c…` 还原到 `28aa0daa…`，热重载后 `watchdog starting / runtime ready`；`deploy-local --deploy --no-build` 重新写回 `e82cc44c…` 并热重载后 `watchdog ready (last tick 07:40:47.467Z)`、`health.recall` ready。备份：`_backup/deploy-20261220-143457`、`144750`、`151318`、`153904`、`160524`。
+- 备注：本机 `github.com:443` 偶发不通而 `api.github.com` 可用；`git push` 连不上时可走 `gh-agent.exe api` 的 git-data API（blobs→tree→commit→PATCH ref；blob 内容用 `git cat-file blob` 取，**不能**读 CRLF 工作区文件）。
