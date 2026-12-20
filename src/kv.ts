@@ -29,8 +29,13 @@ export const KV = {
   prompts: { revision: record<number>('prompt-revision'), version: family<PromptVersion, [revision: number]>('prompt-version:'),
     /** The built-in text of a prompt part an override was edited from, by its `base`, which shows what an upgrade changed. */
     builtIn: family<string, [base: string]>('prompt-built-in:') },
-  /** Runtime: the dispatcher (orchestrator) window's ID, and the single human-facing conversation window's ID (empty when unset). */
-  runtime: { masterId: record<string>('master-id'), frontSessionId: record<string>('front-session-id') },
+  /**
+   * Runtime: the dispatcher (orchestrator) window's ID, the single human-facing conversation window's ID (empty when
+   * unset), and ticket recall's persisted state: the last consumed `flow_fact` seq, the ticket ids already written to
+   * Honeykeep, and when the last memory was written.
+   */
+  runtime: { masterId: record<string>('master-id'), frontSessionId: record<string>('front-session-id'),
+    recallCursor: record<number>('recall-cursor'), recallDone: record<string[]>('recall-done'), recallLastWriteAt: record<string>('recall-last-write-at') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

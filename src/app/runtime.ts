@@ -45,6 +45,7 @@ import { health, type Health, type SourceContext, type SourceHost } from '../sou
 import { Sessions } from './sessions.ts'
 import { FrontBridge, type FrontBridgeAdapter, type FrontTarget } from './front-bridge.ts'
 import { Watchdog } from './watchdog.ts'
+import { Recall, liveRecallSink, searchTicketRecall } from './recall.ts'
 import { SkillPolicy, installSkillAllowlist, pluginRootFromModule, type SkillsRegistryLike } from '../local/roles/skills.ts'
 import { installFrontPolicy } from './front-policy.ts'
 import { installFrontControls } from './front-controls.ts'
@@ -123,6 +124,8 @@ export class Runtime extends Service implements SourceHost {
   readonly bridge: FrontBridge
   /** Periodic read-only observation of stalled, uncovered work; it only appends watchdog flow facts (no recovery in v1). */
   readonly watchdog: Watchdog
+  /** Ticket recall v1: concludes completed/merged tickets into Honeykeep long-term memory and retries failed writes. */
+  readonly recall: Recall
   /** The single control/query implementation shared by the front window tools, HTTP routes and dispatcher tools. */
   readonly taskService: TaskService
   readonly settings: Settings
@@ -212,7 +215,7 @@ export class Runtime extends Service implements SourceHost {
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, orchestratorSessionId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
-        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
+        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link, recallSearch: query => searchTicketRecall(query) }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), orchestratorSessionId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
@@ -236,6 +239,11 @@ export class Runtime extends Service implements SourceHost {
         quiescence: ticketIds => this.executor.quiescence(ticketIds),
         configured: () => setup.configured(), closing: () => this.closing(), now: () => Date.now(),
         logger: (message, error) => ctx.logger.warn('dsh-superagent watchdog: %s%s', message, error !== undefined ? ` (${String(error)})` : ''),
+      })
+      this.recall = new Recall({
+        store, health: board.claim('recall', { state: 'starting', detail: 'Recall has not observed yet', at: now() }),
+        sink: liveRecallSink(), configured: () => setup.configured(), closing: () => this.closing(), now: () => Date.now(),
+        logger: (message, error) => ctx.logger.warn('dsh-superagent recall: %s%s', message, error !== undefined ? ` (${String(error)})` : ''),
       })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
@@ -351,6 +359,7 @@ export class Runtime extends Service implements SourceHost {
     this.effects.start()
     this.bridge.start()
     this.watchdog.start()
+    this.recall.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   private httpHost(): HttpHost {
@@ -367,13 +376,14 @@ export class Runtime extends Service implements SourceHost {
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
-    this.closingFlag = true; const passes = this.passes.stop(); const bridgeStopping = this.bridge.stop(); const watchdogStopping = this.watchdog.stop(); this.stopped.abort()
+    this.closingFlag = true; const passes = this.passes.stop(); const bridgeStopping = this.bridge.stop(); const watchdogStopping = this.watchdog.stop()
+    const recallStopping = this.recall.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
       const ids = [this.orchestratorSessionId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
-      await Promise.allSettled([passes, this.effects.drain(), bridgeStopping, watchdogStopping, ...agents.map(agent => agent.whenIdle())])
+      await Promise.allSettled([passes, this.effects.drain(), bridgeStopping, watchdogStopping, recallStopping, ...agents.map(agent => agent.whenIdle())])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await this.executor.shutdown()
       this.executor.dispose()

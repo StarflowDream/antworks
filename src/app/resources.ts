@@ -19,6 +19,7 @@ import type { Settings } from './settings.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
+import type { RecallCard } from './recall.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
@@ -50,6 +51,7 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'prompt-preview/<id>', holds: 'a composed prompt that orchestrator_prompts_save previewed' },
   { name: 'models', holds: 'model providers, the DSH default and each role\'s model' },
   { name: 'models/<provider>', holds: 'one provider\'s models' },
+  { name: 'recall/…', holds: 'ticket conclusions remembered in Honeykeep, searched by keyword (after `recall/`): memory id, ticket id, title, outcome, result summary, decision and pointers; only current memories of the ticket project' },
   { name: 'feishu/<trigger-id>/…', holds: 'a Feishu original, as the dsh-superagent-feishu skill describes', executor: true },
   { name: 'github/…', holds: 'a GitHub original, as the dsh-superagent-github skill describes', executor: true },
 ]
@@ -69,6 +71,8 @@ export interface ResourceHost {
   mayRead(sessionId: string, revision: number): boolean
   feishuPageSize(): number
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
+  /** Keyword search over Honeykeep's `superagent-tickets` project (current memories only), behind `recall/<query>`. */
+  recallSearch(query: string): Promise<RecallCard[]>
 }
 export interface MainResourceHost extends ResourceHost {
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
@@ -238,6 +242,17 @@ const ROUTES: readonly Route[] = [
         around: { ...around.before ? { before: triggerLine(around.before) } : {}, ...around.after ? { after: triggerLine(around.after) } : {} },
       } : {}),
       ...text(read, found.text) }
+  }],
+  // Recall is main-Session-only: workers read their own ticket through `ticket/<id>/result`, never other tickets' memories.
+  ['recall/', async read => {
+    const host = main(read)
+    let query = read.rest
+    try { query = decodeURIComponent(query) } catch { /* not percent-encoded: keep the literal query */ }
+    query = query.trim()
+    if (!query) return { query: '', hits: 0, items: [], next_offset: null }
+    if ([...query].length > 500) throw new Error('Recall query is too long')
+    const found = await host.recallSearch(query)
+    return { query, hits: found.length, ...list(read, (offset, count) => found.slice(offset, offset + count)) }
   }],
   ['ticket/', async read => {
     const { host, resource, rest, ticketId, signal } = read
