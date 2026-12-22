@@ -250,8 +250,8 @@ export type BiliFetchedComment = {
 
 /** DM session summary for the unified `bili` Source. */
 export type BiliDmSession = { uid: string; unread: number; lastTs: number }
-/** DM message for the unified `bili` Source. */
-export type BiliDmMessage = { key: string; ts: number; fromMe: boolean; fromUid: string; text: string; kind: number }
+/** DM message for the unified `bili` Source. `seqno` (msg_seqno) is the API's pagination cursor when present. */
+export type BiliDmMessage = { key: string; ts: number; fromMe: boolean; fromUid: string; text: string; kind: number; seqno?: number }
 
 const DM_API = 'https://api.vc.bilibili.com'
 
@@ -329,6 +329,7 @@ export function parseBiliDmMessage(raw: any, myUid: number): BiliDmMessage {
   } catch {
     text = String(raw?.content ?? '')
   }
+  const seqno = Number(raw?.msg_seqno)
   return {
     key: String(raw?.msg_key || raw?.msg_seqno || raw?.timestamp || '').trim(),
     ts: Number(raw?.timestamp) || 0,
@@ -336,23 +337,68 @@ export function parseBiliDmMessage(raw: any, myUid: number): BiliDmMessage {
     fromUid: String(raw?.sender_uid ?? ''),
     kind: mt,
     text: text.trim().slice(0, 500),
+    ...(Number.isFinite(seqno) && seqno > 0 ? { seqno } : {}),
+  }
+}
+
+/** One page of DM history plus the server's pagination metadata (`has_more`, `min_seqno`, `max_seqno`). */
+export type BiliDmMessagePage = {
+  /** Rows in chronological order (oldest → newest), same order as `biliFetchSessionMsgs`. */
+  messages: BiliDmMessage[]
+  /** Raw row count returned by the API before local field filtering. */
+  count: number
+  /** Server `has_more` when supplied; undefined when the API omitted it. */
+  hasMore?: boolean
+  minSeqno?: number
+  maxSeqno?: number
+}
+
+export type BiliDmPageOptions = { size?: number; endSeqno?: number; beginSeqno?: number }
+
+/**
+ * Read one page of one DM conversation. `endSeqno` asks for messages strictly older than that seqno;
+ * `beginSeqno` asks for messages strictly newer. Without them the API returns the newest page.
+ */
+export async function biliFetchSessionMsgsPage(cred: BiliCredential, uid: string, options: BiliDmPageOptions = {}, fetchImpl: typeof fetch = globalThis.fetch, timeoutMs = 20000): Promise<BiliDmMessagePage> {
+  const n = Math.max(1, Math.min(50, Math.trunc(Number(options.size) || 10)))
+  const query = new URLSearchParams({ talker_id: String(uid), session_type: '1', size: String(n), build: '0', mobi_app: 'web' })
+  const end = Math.trunc(Number(options.endSeqno) || 0)
+  const begin = Math.trunc(Number(options.beginSeqno) || 0)
+  if (end > 0) query.set('end_seqno', String(end))
+  if (begin > 0) query.set('begin_seqno', String(begin))
+  const data = await biliGetJson(DM_API + '/svr_sync/v1/svr_sync/fetch_session_msgs?' + query.toString(), biliDmHeaders(cred), fetchImpl, timeoutMs)
+  const list = Array.isArray(data.messages) ? data.messages : []
+  const myUid = Number(cred.dedeuserid)
+  const messages: BiliDmMessage[] = list.slice().reverse().map((raw: any) => parseBiliDmMessage(raw, myUid))
+  const seqnos = messages.map(message => message.seqno).filter((seqno): seqno is number => typeof seqno === 'number' && seqno > 0)
+  const serverMin = Number(data.min_seqno)
+  const serverMax = Number(data.max_seqno)
+  const minSeqno = seqnos.length ? Math.min(...seqnos) : (Number.isFinite(serverMin) && serverMin > 0 ? serverMin : undefined)
+  const maxSeqno = seqnos.length ? Math.max(...seqnos) : (Number.isFinite(serverMax) && serverMax > 0 ? serverMax : undefined)
+  const rawHasMore = data.has_more ?? data.hasMore
+  const hasMore = rawHasMore === undefined || rawHasMore === null ? undefined : rawHasMore === true || Number(rawHasMore) > 0
+  return {
+    messages, count: list.length,
+    ...(hasMore !== undefined ? { hasMore } : {}),
+    ...(minSeqno !== undefined ? { minSeqno } : {}),
+    ...(maxSeqno !== undefined ? { maxSeqno } : {}),
   }
 }
 
 /** Read the most recent messages of one DM conversation (API returns newest first; reversed to oldest→newest). */
 export async function biliFetchSessionMsgs(cred: BiliCredential, uid: string, size = 10, fetchImpl: typeof fetch = globalThis.fetch, timeoutMs = 20000): Promise<BiliDmMessage[]> {
-  const n = Math.max(1, Math.min(50, Math.trunc(Number(size) || 10)))
-  const query = new URLSearchParams({ talker_id: String(uid), session_type: '1', size: String(n), build: '0', mobi_app: 'web' })
-  const data = await biliGetJson(DM_API + '/svr_sync/v1/svr_sync/fetch_session_msgs?' + query.toString(), biliDmHeaders(cred), fetchImpl, timeoutMs)
-  const list = Array.isArray(data.messages) ? data.messages : []
-  const myUid = Number(cred.dedeuserid)
-  return list.slice().reverse().map((raw: any) => parseBiliDmMessage(raw, myUid))
+  return (await biliFetchSessionMsgsPage(cred, uid, { size }, fetchImpl, timeoutMs)).messages
 }
 
-/** Read page 1 of top-level comments of one video; rows keep the fields the unified source maps/filters. */
-export async function biliFetchCommentsPage(cred: BiliCredential, video: { bv: string; oid: number }, pageSize = 10, fetchImpl: typeof fetch = globalThis.fetch, timeoutMs = 20000): Promise<BiliFetchedComment[]> {
+/** One page of top-level comments plus the API total (`data.page.count`) when supplied. */
+export type BiliFetchedCommentPage = { rows: BiliFetchedComment[]; total?: number }
+
+/** Read one page (`pn`, 1-based) of top-level comments of one video; rows keep the fields the unified source maps/filters. */
+export async function biliFetchCommentsPageAt(cred: BiliCredential, video: { bv: string; oid: number }, page = 1, pageSize = 10, fetchImpl: typeof fetch = globalThis.fetch, timeoutMs = 20000): Promise<BiliFetchedCommentPage> {
   const ps = Math.max(1, Math.min(20, Math.trunc(Number(pageSize) || 10)))
-  const url = `https://api.bilibili.com/x/v2/reply?type=1&oid=${Number(video.oid)}&pn=1&ps=${ps}&sort=2`
+  const pn = Math.max(1, Math.trunc(Number(page) || 1))
+  // sort=0 is chronological (newest first); sort=2 is "hot" and would hide new low-rank comments on later pages.
+  const url = `https://api.bilibili.com/x/v2/reply?type=1&oid=${Number(video.oid)}&pn=${pn}&ps=${ps}&sort=0`
   const data = await biliGetJson(url, biliCommentHeaders(cred), fetchImpl, timeoutMs)
   const replies = Array.isArray(data.replies) ? data.replies : []
   const rows: BiliFetchedComment[] = []
@@ -366,7 +412,13 @@ export async function biliFetchCommentsPage(cred: BiliCredential, video: { bv: s
       replied: Boolean(r?.replies?.length) || sole, soleMention: sole,
     })
   }
-  return rows
+  const total = Number(data?.page?.count)
+  return { rows, ...(Number.isFinite(total) && total >= 0 ? { total } : {}) }
+}
+
+/** Read page 1 of top-level comments of one video; rows keep the fields the unified source maps/filters. */
+export async function biliFetchCommentsPage(cred: BiliCredential, video: { bv: string; oid: number }, pageSize = 10, fetchImpl: typeof fetch = globalThis.fetch, timeoutMs = 20000): Promise<BiliFetchedComment[]> {
+  return (await biliFetchCommentsPageAt(cred, video, 1, pageSize, fetchImpl, timeoutMs)).rows
 }
 
 /**

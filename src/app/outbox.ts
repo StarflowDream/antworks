@@ -46,7 +46,12 @@ export class Outbox implements OutboxPort {
       if (store.receipts.withdraw(id)) effects.cancel('reply', id)
     })
   }
-  sent(): Promise<void> { return this.host.effects.idle('reply') }
+  sent(): Promise<void> {
+    // Backlog rows have no reply effect yet; promote any that became due (new quota day, raised limit) before
+    // waiting for the queue so an overdue backlog heals on the clock instead of waiting for a manual call.
+    this.host.bili?.promoteBacklog()
+    return this.host.effects.idle('reply')
+  }
   private async deliver(id: string): Promise<void> {
     const { store, sources, commands } = this.host
     const receipt = store.receipts.get(id)

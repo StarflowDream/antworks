@@ -241,7 +241,9 @@ export class BiliOutbox {
       }
       this.effects.enqueue('reply', id, {})
     })
-    if (!this.store.receipts.get(id)?.backlog) this.promoteBacklog()
+    // Promote any earlier backlog rows as well; a newly queued row must not hide them and a new backlog row
+    // must not stop other buckets that already have room.
+    this.promoteBacklog()
     return this.store.receipts.get(id)!
   }
 
@@ -277,7 +279,9 @@ export class BiliOutbox {
         this.effects.enqueue('reply', current.id, {})
       })
       if (updated) promoted += 1
-      else break
+      // One blocked row (e.g. a permanently-zero bucket or today's exhausted quota) must not hide later
+      // backlog rows belonging to another bucket/day that can be promoted.
+      else continue
     }
     return promoted
   }
@@ -362,17 +366,26 @@ export class BiliOutbox {
       if (target.kind === 'dm') await sendDmMessage(cred, target.uid, current.text, { fetch: this.fetchImpl, timeoutMs: this.timeoutMs })
       else await sendCommentReply(cred, { oid: target.oid, rpid: target.rpid }, current.text, { fetch: this.fetchImpl, timeoutMs: this.timeoutMs })
       markBiliRate(kv, this.now(), kind)
-      this.settle(sending, { status: 'sent', delivery: 'sent', remoteReceipt: { at: this.iso() } })
+      const { lastError: _lastError, ...sentBase } = sending
+      this.settle(sentBase, { status: 'sent', delivery: 'sent', remoteReceipt: { at: this.iso() } })
     } catch (error) {
       markBiliRate(kv, this.now(), kind)
       const message = this.graphError(error)
       const at = this.iso()
-      if (isBiliRisk(error)) tripBiliCooldown(kv, this.now(), config.cooldownBaseSeconds)
+      const risk = isBiliRisk(error)
+      if (risk) tripBiliCooldown(kv, this.now(), config.cooldownBaseSeconds)
       const outcome = error instanceof BiliOutboundError ? error.outcome : 'retryable'
       if (outcome === 'unknown') {
         // The request may have reached B站: keep the quota reserved and never resend automatically.
         this.settle(sending, { status: 'dropped', delivery: 'unknown', dropped: { at, reason: 'channelGone' }, lastError: message })
         return
+      }
+      if (risk) {
+        // HTTP 412 is risk-control rejecting the request before it was sent ("未发出"). Cooldown is temporary:
+        // keep the record pending with its quota still reserved; the reply effect retries only after cooldown
+        // expiry and a successful nav probe, so it never settles as a terminal dropped/gone outcome.
+        this.settle(sending, { status: 'pending', delivery: 'queued', lastError: message })
+        throw new Later('Bilibili 412 risk-control cooldown; record kept pending')
       }
       if (outcome === 'terminal') {
         this.releaseQuota(sending)

@@ -22,7 +22,7 @@ const RoutingNoteSchema = z.string().trim()
 export interface MainToolsHost {
   readonly context: Context
   readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'replyReceipt' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
@@ -254,7 +254,14 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         // A channel-less front ticket has nothing external to reply to: a structured no-op, never an error.
         if (reply.noChannel) return { frontNoReply: true, purpose: args.purpose, status: reply.status }
         await host.sendReplies()
-        return { status: host.store.replyStatus(reply.id) ?? reply.status }
+        const receipt = host.store.replyReceipt(reply.id)
+        return {
+          status: receipt?.status ?? reply.status,
+          // Bili Outbox receipts carry the detailed outcome: unknown (may have been delivered, never retried),
+          // gone/failed (terminal) or queued (pending/cooldown). Omit them for channels without detail receipts.
+          ...(receipt?.delivery ? { delivery: receipt.delivery } : {}),
+          ...(receipt?.lastError ? { lastError: receipt.lastError } : {}),
+        }
       },
     }),
     tool({

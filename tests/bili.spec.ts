@@ -27,10 +27,11 @@ import {
   analyzeBiliCommand, classifyBiliSender, composeBiliAutoReply, detectBiliCommand, routeBiliDm, BILI_OWNER_UID, BILI_AZURE_UID,
 } from '../src/sources/bili-routing.ts'
 import {
-  BILI_COOLDOWN_KEY, biliDayKey, biliRateAllowed, clearBiliCooldown, cooldownState, markBiliRate, releaseBiliQuota,
+  BILI_COOLDOWN_KEY, biliDayKey, biliQuotaCount, biliRateAllowed, clearBiliCooldown, cooldownState, markBiliRate, releaseBiliQuota,
   reserveBiliQuota, tripBiliCooldown, type BiliKv,
 } from '../src/sources/bili-control.ts'
 import { startRuntime } from './fixtures/host.ts'
+import { mainTools } from '../src/app/tools/main.ts'
 
 const CRED: BiliCredential = { sessdata: 'SESS', bili_jct: 'JCT', buvid3: 'BUV', dedeuserid: '999' }
 const OWNER = BILI_OWNER_UID
@@ -482,6 +483,221 @@ describe('bili SourceKind mapping and poll loop', () => {
     expect(reports[1]!.value.state).toBe('ready')
     expect(waits.every(ms => ms >= 1000)).toBe(true)
   })
+
+  type RawDm = { msg_key: string; msg_seqno?: number; timestamp: number; sender_uid: number; content: string }
+  type RawComment = { rpid: number; uname: string; mid: string; message: string; ctime: number }
+
+  /** Pagination-aware fake of the B站 read APIs: real size/pn/end_seqno slicing, with switches to simulate a broken server. */
+  function ingressNet() {
+    const state = {
+      sessions: [] as Array<{ talker_id: number; unread_count: number; last_msg: { timestamp: number } }>,
+      messages: {} as Record<string, RawDm[]>,
+      comments: {} as Record<string, RawComment[]>,
+      calls: [] as string[],
+      dmPagingBroken: false,
+      commentPagingBroken: false,
+    }
+    const oidToBv: Record<string, string> = { '100': 'BV1OLD', '200': 'BV1NEW' }
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit): Promise<Response> => {
+      const url = input instanceof URL ? input : new URL(typeof input === 'string' ? input : input.url)
+      const path = url.pathname
+      if (path === '/session_svr/v1/session_svr/get_sessions') {
+        state.calls.push('sessions')
+        return json({ code: 0, data: { session_list: state.sessions } })
+      }
+      if (path === '/svr_sync/v1/svr_sync/fetch_session_msgs') {
+        const uid = url.searchParams.get('talker_id') ?? ''
+        const size = Number(url.searchParams.get('size') ?? 10)
+        const end = Number(url.searchParams.get('end_seqno') ?? 0)
+        state.calls.push(`dm:${uid}:${end}:${size}`)
+        let list = [...(state.messages[uid] ?? [])].sort((a, b) => (b.msg_seqno ?? b.timestamp) - (a.msg_seqno ?? a.timestamp))
+        if (end > 0 && !state.dmPagingBroken) list = list.filter(m => (m.msg_seqno ?? m.timestamp) < end)
+        const page = list.slice(0, size)
+        return json({ code: 0, data: {
+          messages: page,
+          has_more: list.length > size ? 1 : 0,
+          min_seqno: page.length && page.every(m => m.msg_seqno !== undefined) ? Math.min(...page.map(m => m.msg_seqno!)) : 0,
+          max_seqno: page.length && page.every(m => m.msg_seqno !== undefined) ? Math.max(...page.map(m => m.msg_seqno!)) : 0,
+        } })
+      }
+      if (path === '/x/v2/reply') {
+        const bv = oidToBv[url.searchParams.get('oid') ?? ''] ?? ''
+        const ps = Number(url.searchParams.get('ps') ?? 10)
+        const pn = Number(url.searchParams.get('pn') ?? 1)
+        state.calls.push(`comments:${bv}:${pn}:${ps}`)
+        const all = state.comments[bv] ?? []
+        // Broken server: always only the newest 10, ignoring both pn and a larger ps.
+        const list = state.commentPagingBroken ? all.slice(0, 10) : all.slice((pn - 1) * ps, pn * ps)
+        return json({ code: 0, data: {
+          replies: list.map(r => ({ rpid: r.rpid, ctime: r.ctime, like: 0, replies: [], member: { uname: r.uname, mid: Number(r.mid) }, content: { message: r.message } })),
+          page: { num: pn, size: ps, count: all.length },
+        } })
+      }
+      if (path === '/x/web-interface/nav') {
+        return json({ code: 0, data: { wbi_img: {
+          img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+          sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+        } } })
+      }
+      if (path === '/x/v2/reply/add' || path === '/web_im/v1/web_im/send_msg') return json({ code: 0, data: { rpid: 1, msg_key: 'mk' } })
+      throw new Error('unexpected request ' + path)
+    })
+    return { state, fetch: fetchImpl as unknown as typeof fetch }
+  }
+
+  const dmRow = (key: string, seqno: number, timestamp: number, text: string, sender = OWNER): RawDm => ({
+    msg_key: key, msg_seqno: seqno, timestamp, sender_uid: Number(sender), content: JSON.stringify({ content: text }),
+  })
+  const commentRow = (rpid: number, ctime: number, message: string): RawComment => ({ rpid, ctime, uname: `u${rpid}`, mid: String(1000 + rpid), message })
+
+  it('catches up all 12 DMs across pages after seed even when the session is already read (unread=0)', async () => {
+    const config = CONFIG()
+    const net = ingressNet()
+    net.state.sessions = [{ talker_id: Number(OWNER), unread_count: 0, last_msg: { timestamp: 1000 } }]
+    net.state.messages[OWNER] = [dmRow('base', 1, 1000, '旧私信')]
+    const ctx = fakeCtx()
+    const deps: BiliPollDeps = { credential: CRED, fetch: net.fetch, sleep: async () => {} }
+    const seed = await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 })
+    expect(seed.dm).toMatchObject({ seeded: true, emitted: 0, fresh: 1 })
+
+    const newRows = Array.from({ length: 12 }, (_, i) => dmRow(`m${12 - i}`, 13 - i, 1012 - i, `新私信${12 - i}`))
+    net.state.messages[OWNER] = [...newRows, ...net.state.messages[OWNER]!]
+    net.state.sessions = [{ talker_id: Number(OWNER), unread_count: 0, last_msg: { timestamp: 1012 } }]
+    const r = await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 + 30_000 })
+    expect(r.dm).toMatchObject({ seeded: false, emitted: 12, fresh: 12, notices: 12 })
+    expect(ctx.received.map(t => String(t.meta.key))).toEqual(Array.from({ length: 12 }, (_, i) => `m${i + 1}`))
+    expect(ctx.state.get(`bili:cursor:dm:${OWNER}`)).toBe(1012)
+    expect(net.state.calls.filter(c => c.startsWith('dm:'))).toEqual(['dm:' + OWNER + ':0:10', 'dm:' + OWNER + ':0:10', 'dm:' + OWNER + ':4:10'])
+  })
+
+  it('catches up 12 DMs by growing the page window when the API omits msg_seqno', async () => {
+    const config = CONFIG()
+    const net = ingressNet()
+    net.state.sessions = [{ talker_id: Number(OWNER), unread_count: 0, last_msg: { timestamp: 1000 } }]
+    net.state.messages[OWNER] = [{ msg_key: 'base', timestamp: 1000, sender_uid: Number(OWNER), content: JSON.stringify({ content: '旧私信' }) } as RawDm]
+    const ctx = fakeCtx()
+    const deps: BiliPollDeps = { credential: CRED, fetch: net.fetch, sleep: async () => {} }
+    await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 })
+    net.state.messages[OWNER] = [
+      ...Array.from({ length: 12 }, (_, i) => ({ msg_key: `n${12 - i}`, timestamp: 1012 - i, sender_uid: Number(OWNER), content: JSON.stringify({ content: `无序号${12 - i}` }) } as RawDm)),
+      ...net.state.messages[OWNER]!,
+    ]
+    net.state.sessions = [{ talker_id: Number(OWNER), unread_count: 0, last_msg: { timestamp: 1012 } }]
+    const r = await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 + 30_000 })
+    expect(r.dm).toMatchObject({ seeded: false, emitted: 12, fresh: 12 })
+    expect(ctx.received.map(t => String(t.meta.key))).toEqual(Array.from({ length: 12 }, (_, i) => `n${i + 1}`))
+    expect(net.state.calls.filter(c => c.startsWith('dm:'))).toEqual(['dm:' + OWNER + ':0:10', 'dm:' + OWNER + ':0:10', 'dm:' + OWNER + ':0:20'])
+  })
+
+  it('fetches a read session (unread=0, lastTs changed) for other senders too instead of skipping it forever', async () => {
+    const config = CONFIG()
+    const net = ingressNet()
+    net.state.sessions = [{ talker_id: Number(STRANGER), unread_count: 0, last_msg: { timestamp: 1000 } }]
+    net.state.messages[STRANGER] = [dmRow('s-old', 1, 1000, '旧陌生人私信', STRANGER)]
+    const ctx = fakeCtx()
+    const deps: BiliPollDeps = { credential: CRED, fetch: net.fetch, sleep: async () => {} }
+    await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 })
+    expect(ctx.state.get(`bili:cursor:dm:${STRANGER}`)).toBe(1000)
+
+    net.state.messages[STRANGER] = [dmRow('s-new', 2, 2000, '你好，想问问怎么做', STRANGER), ...net.state.messages[STRANGER]!]
+    net.state.sessions = [{ talker_id: Number(STRANGER), unread_count: 0, last_msg: { timestamp: 2000 } }]
+    const r = await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 + 30_000 })
+    expect(r.dm).toMatchObject({ seeded: false, fresh: 1, autoReplies: 1 })
+    expect(ctx.state.get(`bili:inbox:${STRANGER}:s-new`)).toMatchObject({ text: '你好，想问问怎么做', route: 'other' })
+    expect(ctx.messages).toHaveLength(1)
+    expect(ctx.state.get(`bili:cursor:dm:${STRANGER}`)).toBe(2000)
+  })
+
+  it('keeps the DM cursor and reports health/gap error when pagination cannot reach the old cursor', async () => {
+    const config = CONFIG()
+    const net = ingressNet()
+    net.state.sessions = [{ talker_id: Number(OWNER), unread_count: 0, last_msg: { timestamp: 1000 } }]
+    net.state.messages[OWNER] = [dmRow('base', 1, 1000, '旧私信')]
+    const ctx = fakeCtx()
+    const deps: BiliPollDeps = { credential: CRED, fetch: net.fetch, sleep: async () => {} }
+    await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 })
+    net.state.messages[OWNER] = [
+      ...Array.from({ length: 12 }, (_, i) => dmRow(`m${13 - i}`, 14 - i, 1013 - i, `新私信${13 - i}`)),
+      ...net.state.messages[OWNER]!,
+    ]
+    net.state.sessions = [{ talker_id: Number(OWNER), unread_count: 12, last_msg: { timestamp: 1013 } }]
+    net.state.dmPagingBroken = true
+    await expect(pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 + 30_000 })).rejects.toThrow(/gap|缺口|cursor/i)
+    expect(ctx.state.get('bili:cursor:dm:' + OWNER)).toBe(1000)
+    expect(ctx.received).toEqual([])
+    expect(ctx.state.get(`bili:seen:dm:${OWNER}:m2`)).toBeUndefined()
+    expect(ctx.state.get('bili:polledAt:dm')).toBe(T0)
+  })
+
+  it('paginates comments beyond the first page after seed instead of skipping older new comments', async () => {
+    const config = CONFIG()
+    const net = ingressNet()
+    const ctx = fakeCtx()
+    const deps: BiliPollDeps = { credential: CRED, fetch: net.fetch, sleep: async () => {} }
+    net.state.comments.BV1NEW = [commentRow(1, 1000, '旧评论')]
+    const seed = await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 })
+    expect(seed.comment).toMatchObject({ seeded: true, emitted: 0, fresh: 1 })
+    net.state.comments.BV1NEW = [
+      ...Array.from({ length: 12 }, (_, i) => commentRow(13 - i, 1012 - i, `新评论${13 - i}`)),
+      ...net.state.comments.BV1NEW,
+    ]
+    const r = await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 + 60_000 })
+    expect(r.comment).toMatchObject({ seeded: false, emitted: 12, fresh: 12 })
+    expect(ctx.received.filter(t => t.source === 'bili' && String(t.meta.channel) === 'comment').map(t => String(t.meta.rpid)))
+      .toEqual(Array.from({ length: 12 }, (_, i) => String(i + 2)))
+  })
+
+  it('keeps the comment cursor and reports gap/health error when comment pagination stalls before reaching the old cursor', async () => {
+    const config = CONFIG()
+    const net = ingressNet()
+    const ctx = fakeCtx()
+    const deps: BiliPollDeps = { credential: CRED, fetch: net.fetch, sleep: async () => {} }
+    net.state.comments.BV1NEW = [commentRow(1, 1000, '旧评论')]
+    await pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 })
+    const cursorKey = 'bili:cursor:comment:BV1NEW'
+    const before = ctx.state.get(cursorKey)
+    expect(before).toBeDefined()
+    net.state.comments.BV1NEW = [
+      ...Array.from({ length: 12 }, (_, i) => commentRow(14 - i, 1013 - i, `新评论${14 - i}`)),
+      ...net.state.comments.BV1NEW,
+    ]
+    net.state.commentPagingBroken = true
+    await expect(pollBiliOnce(ctx.ctx, config, { ...deps, now: () => T0 + 60_000 })).rejects.toThrow(/gap|缺口|cursor/i)
+    expect(ctx.state.get(cursorKey)).toEqual(before)
+    expect(ctx.received).toEqual([])
+    expect(ctx.state.get('bili:seen:comment:BV1NEW:2')).toBeUndefined()
+    expect(ctx.state.get('bili:polledAt:comment')).toBe(T0)
+  })
+
+  it('reports an ingress gap as the source health error (never ready) and leaves the old cursor untouched', async () => {
+    const config = CONFIG()
+    const net = ingressNet()
+    const ctx = fakeCtx()
+    net.state.sessions = [{ talker_id: Number(OWNER), unread_count: 0, last_msg: { timestamp: 1000 } }]
+    net.state.messages[OWNER] = [dmRow('base', 1, 1000, '旧私信')]
+    await pollBiliOnce(ctx.ctx, config, { credential: CRED, fetch: net.fetch, now: () => T0 })
+    net.state.messages[OWNER] = [
+      ...Array.from({ length: 12 }, (_, i) => dmRow(`m${13 - i}`, 14 - i, 1013 - i, `新私信${13 - i}`)),
+      ...net.state.messages[OWNER]!,
+    ]
+    net.state.sessions = [{ talker_id: Number(OWNER), unread_count: 12, last_msg: { timestamp: 1013 } }]
+    net.state.dmPagingBroken = true
+    const reports: Array<{ entry: string; value: { state: string; detail?: string } }> = []
+    const controller = new AbortController()
+    const source = {
+      ready: Promise.resolve(), config: () => config, state: ctx.state, receive: ctx.receive, notify: ctx.notify, notifyMain: ctx.notifyMain,
+      report: (entry: string, value: { state: string; detail?: string }) => { reports.push({ entry, value }); controller.abort() },
+    } as unknown as Parameters<typeof runBiliLoop>[0]
+    await runBiliLoop(source, controller.signal, {
+      deps: { credential: CRED, fetch: net.fetch, now: () => T0 + 30_000, sleep: async () => {} }, wait: async () => {},
+    })
+    expect(reports).toHaveLength(1)
+    expect(reports[0]!.entry).toBe('bili')
+    expect(reports[0]!.value.state).toBe('error')
+    expect(reports[0]!.value.detail).toMatch(/gap|缺口/i)
+    expect(reports[0]!.value.detail).toMatch(/cursor/i)
+    expect(ctx.state.get(`bili:cursor:dm:${OWNER}`)).toBe(1000)
+  })
 })
 
 describe('bili control helpers: quota and rate limit', () => {
@@ -694,6 +910,13 @@ describe('Bili Outbox: one queue, idempotency, quota, cooldown, rate limit, unkn
     expect(timeout).toMatchObject({ status: 'dropped', delivery: 'unknown', attempts: 1 })
     expect(timeout.dropped?.reason).toBe('channelGone')
     expect(timeout.lastError).toMatch(/超时/)
+    // Quota stays reserved for an unknown outcome (it may have been delivered) and the detailed receipt resolves
+    // through the outbound message id so callers can tell unknown apart from a retryable failure.
+    expect(timeout.quotaReserved).toBe(true)
+    expect(biliQuotaCount(h.store as unknown as BiliKv, biliDayKey(current), 'comment')).toBe(1)
+    expect(h.store.replyReceipt('reply:bili:comment:BV1NEW:42:超时')).toMatchObject({
+      status: 'dropped', delivery: 'unknown', lastError: expect.stringMatching(/超时/),
+    })
     expect(router.calls.filter(c => c.kind === 'comment')).toHaveLength(1)
     // Advancing well past every retry window never re-attempts.
     for (let i = 0; i < 3; i++) await at(300_000)
@@ -703,13 +926,16 @@ describe('Bili Outbox: one queue, idempotency, quota, cooldown, rate limit, unkn
     // (A socket hang-up after the request may have been sent is classified unknown by the transport as well.)
   })
 
-  it('on 412 settles gone once, trips the shared cooldown, holds other Bili records with zero requests, then probes before resuming', async () => {
+  it('on 412 keeps the record pending with its quota reserved, trips the shared cooldown, holds other Bili records with zero requests, then probes and sends both after expiry', async () => {
     router.state.commentStatus = 412
     h.outbox.send(commentMsg('reply:bili:comment:BV1NEW:42:被412', '被风控', 't1', '42'))
     await drive()
     const first = h.bili.receipt('reply:bili:comment:BV1NEW:42:被412')!
-    expect(first).toMatchObject({ status: 'dropped', delivery: 'gone', attempts: 1 })
+    // 412 is a risk-control rejection ("not sent") recoverable after cooldown: never a terminal dropped/gone receipt.
+    expect(first).toMatchObject({ status: 'pending', delivery: 'queued', attempts: 1, quotaReserved: true })
     expect(first.lastError).toMatch(/412/)
+    expect(first.dropped).toBeUndefined()
+    expect(biliQuotaCount(h.store as unknown as BiliKv, biliDayKey(current), 'comment')).toBe(1)
     const cd = cooldownState(h.store, current)
     expect(cd).toMatchObject({ active: true, streak: 1 })
     expect(cd.until).toBe(current + 600_000)
@@ -727,11 +953,13 @@ describe('Bili Outbox: one queue, idempotency, quota, cooldown, rate limit, unkn
     await at(300_000)
     expect(router.calls).toEqual([])
 
-    // After cooldown expiry: first call is the lightweight nav probe, then the queued send goes out.
+    // After cooldown expiry: first call is the lightweight nav probe, then both pending sends go out once, in queue order.
     await at(300_001)
     expect(router.calls[0]).toEqual({ kind: 'nav' })
-    expect(router.calls.filter(c => c.kind === 'comment')).toEqual([{ kind: 'comment', text: '排队回复' }])
+    expect(router.calls.filter(c => c.kind === 'comment')).toEqual([{ kind: 'comment', text: '被风控' }, { kind: 'comment', text: '排队回复' }])
     expect(cooldownState(h.store, current)).toMatchObject({ active: false, streak: 0 })
+    expect(h.bili.receipt('reply:bili:comment:BV1NEW:42:被412')).toMatchObject({ status: 'sent', delivery: 'sent', attempts: 2, quotaReserved: true })
+    expect(h.bili.receipt('reply:bili:comment:BV1NEW:42:被412')?.lastError).toBeUndefined()
     expect(h.bili.receipt('reply:bili:comment:BV1NEW:43:排队')).toMatchObject({ status: 'sent', delivery: 'sent', attempts: 1 })
   })
 
@@ -749,10 +977,39 @@ describe('Bili Outbox: one queue, idempotency, quota, cooldown, rate limit, unkn
     const third = h.bili.receipt(ids[2]!)
     expect(third).toMatchObject({ status: 'pending', delivery: 'backlog', backlog: true, attempts: 0 })
     expect(third?.backlogReason).toBe('quota')
-    // Next day: promotion reserves the new day's quota and sends the backlog record once.
-    await at(24 * 3600_000, () => { h.bili.promoteBacklog() })
+    // Next day: the overdue backlog promotes itself on the clock (no manual promoteBacklog) and sends once.
+    await at(24 * 3600_000)
     expect(h.bili.receipt(ids[2]!)).toMatchObject({ status: 'sent', delivery: 'sent', attempts: 1 })
     expect(router.calls.filter(c => c.kind === 'comment').map(c => c.text)).toEqual(['回复1', '回复2', '回复3'])
+  })
+
+  it('does not let a blocked first backlog row stop promotion of a later row in another bucket', async () => {
+    vi.useRealTimers()
+    h.store.close()
+    rmSync(dir, { recursive: true, force: true })
+    dir = mkdtempSync(join(tmpdir(), 'bili-out-'))
+    vi.useFakeTimers({ toFake: ['Date'], now: current })
+    h = harness({ commentReplyPerDay: 1, dmReplyPerDay: 10, dutyDmPerDay: 0, minSendIntervalMs: 0, commentSendIntervalMs: 0, dmSendIntervalMs: 0 })
+    // Use today's only comment slot.
+    h.outbox.send(commentMsg('reply:bili:comment:BV1NEW:1:A', 'A', 't1', '1'))
+    await drive()
+    expect(router.calls.filter(c => c.kind === 'comment').map(c => c.text)).toEqual(['A'])
+    // Row order in the backlog: a permanently blocked duty_dm (limit 0) first, then a quota-blocked comment.
+    const duty = h.bili.enqueue({ purpose: 'duty_dm', channel: { kind: 'dm', uid: OWNER }, text: 'duty' })
+    const blocked = h.bili.enqueue({
+      purpose: 'auto_comment_reply', channel: { kind: 'comment', bv: 'BV1NEW', oid: '200', rpid: '2' },
+      text: 'B', ticketId: 't2', inboundEventId: 'comment:BV1NEW:2', replyKind: 'reply',
+    })
+    expect(duty).toMatchObject({ status: 'pending', delivery: 'backlog', backlog: true })
+    expect(blocked).toMatchObject({ status: 'pending', delivery: 'backlog', backlog: true })
+    // Raise the comment allowance, then enqueue an unrelated DM: its enqueue path must promote B past the blocked duty row.
+    const settings = h.store.settings()
+    h.store.saveSettings({ ...settings, sources: { ...settings.sources, bili: { enabled: true, config: { ...h.config, commentReplyPerDay: 2 } } } })
+    h.outbox.send(dmMsg(`reply:bili:dm:${OWNER}:prompt`, '触发提升'))
+    await drive()
+    expect(h.bili.receipt(blocked.id)).toMatchObject({ status: 'sent', delivery: 'sent' })
+    expect(h.bili.receipt(duty.id)).toMatchObject({ status: 'pending', delivery: 'backlog', backlog: true })
+    expect(router.calls.filter(c => c.kind === 'comment').map(c => c.text)).toEqual(['A', 'B'])
   })
 
   it('releases quota when a send is gone or fails, so failures never consume the daily allowance', async () => {
@@ -901,5 +1158,91 @@ describe('Runtime wiring: bili Source -> unified Outbox -> main-window notice', 
       if (h) await h.stop()
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('promotes a quota backlog row across midnight on the Runtime pass tick without a new enqueue or manual promote', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bili-runtime-'))
+    const credFile = join(dir, 'cred.json')
+    const videosFile = join(dir, 'videos.json')
+    writeFileSync(credFile, JSON.stringify(CRED), 'utf8')
+    writeFileSync(videosFile, '[]', 'utf8')
+    const sent: string[] = []
+    const fakeFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = input instanceof URL ? input : new URL(typeof input === 'string' ? input : input.url)
+      if (url.pathname === '/x/v2/reply/add') {
+        sent.push(String((init?.body as URLSearchParams)?.get('message') ?? ''))
+        return json({ code: 0, data: { rpid: 999 } })
+      }
+      if (url.pathname === '/x/web-interface/nav') {
+        return json({ code: 0, data: { wbi_img: {
+          img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+          sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+        } } })
+      }
+      throw new Error('unexpected ' + url.pathname)
+    })
+    vi.stubGlobal('fetch', fakeFetch)
+    let h: Awaited<ReturnType<typeof startRuntime>> | undefined
+    try {
+      h = await startRuntime()
+      h.runtime.sources.register(biliKind)
+      const settings = h.runtime.store.settings()
+      h.runtime.store.saveSettings({
+        ...settings, eval: { ...settings.eval, mode: 'off' },
+        sources: { ...settings.sources, bili: { enabled: true, config: {
+          credentialFile: credFile, videosFile, minSendIntervalMs: 0, commentSendIntervalMs: 0, dmSendIntervalMs: 0, commentReplyPerDay: 1,
+        } } },
+      })
+      const msg = (n: number): OutboundMessage => ({
+        id: `reply:bili:comment:BV1NEW:${n}:回复${n}`, kind: 'reply', text: `回复${n}`, ticketId: `t${n}`,
+        channel: { source: 'bili', thread: `bili:comment:BV1NEW:${n}`, address: { kind: 'comment', bv: 'BV1NEW', oid: '200', rpid: String(n) } },
+      })
+      h.runtime.outbox.send(msg(1))
+      h.runtime.outbox.send(msg(2))
+      await h.runtime.sendReplies()
+      expect(sent).toEqual(['回复1'])
+      expect(h.runtime.biliOutbox.receipt('reply:bili:comment:BV1NEW:2:回复2')).toMatchObject({ status: 'pending', delivery: 'backlog', backlog: true })
+      // Cross midnight with no enqueue and no manual promote: the Runtime's next pass tick must heal the backlog.
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 24 * 3600_000 })
+      try {
+        await h.runtime.pump()
+        await h.runtime.sendReplies()
+      } finally { vi.useRealTimers() }
+      expect(sent).toEqual(['回复1', '回复2'])
+      expect(h.runtime.biliOutbox.receipt('reply:bili:comment:BV1NEW:2:回复2')).toMatchObject({ status: 'sent', delivery: 'sent' })
+    } finally {
+      vi.unstubAllGlobals()
+      clearWbiCache()
+      if (h) await h.stop()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('orchestrator_reply exposes Bili receipt detail', () => {
+  async function replyWith(receipt: Record<string, unknown>) {
+    const host = {
+      engine: { reply: vi.fn(() => ({ id: 'reply-id-1', status: 'pending', reused: false })) },
+      store: { replyReceipt: vi.fn(() => receipt), replyStatus: vi.fn(() => receipt.status) },
+      requestPass: vi.fn(), quietly: <T>(run: () => T) => run(), sendReplies: vi.fn(async () => {}),
+    } as unknown as Parameters<typeof mainTools>[0]
+    const tools = mainTools(host, { id: 'main' } as never)
+    const reply = tools.find(item => item.name === 'orchestrator_reply')!
+    return await reply.execute({ ticket_id: 't1', purpose: 'result', text: 'done' }, new AbortController().signal)
+  }
+
+  it('surfaces delivery and lastError for an unknown outcome instead of only dropped', async () => {
+    const result = await replyWith({ id: 'reply-id-1', status: 'dropped', delivery: 'unknown', lastError: 'B站回评请求超时（可能已发出，重试有重复风险）' })
+    expect(result).toEqual({ status: 'dropped', delivery: 'unknown', lastError: 'B站回评请求超时（可能已发出，重试有重复风险）' })
+  })
+
+  it('shows a pending/queued 412 record with its cooldown error while it waits to retry', async () => {
+    const result = await replyWith({ id: 'reply-id-1', status: 'pending', delivery: 'queued', lastError: 'B站 412 风控' })
+    expect(result).toEqual({ status: 'pending', delivery: 'queued', lastError: 'B站 412 风控' })
+  })
+
+  it('keeps the plain status shape for receipts without detailed delivery such as Feishu', async () => {
+    const result = await replyWith({ id: 'reply-id-1', status: 'dropped' })
+    expect(result).toEqual({ status: 'dropped' })
   })
 })

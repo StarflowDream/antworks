@@ -356,10 +356,17 @@ export class Store implements Repositories {
    * Bili Outbox records use a derived idempotency id, so outbound message ids resolve through the alias KV record.
    */
   replyStatus(id: string): ReplyStatus | undefined {
-    const direct = this.receipts.get(id)?.status
+    return this.replyReceipt(id)?.status
+  }
+  /**
+   * Full receipt of a queued message, resolving Bili Outbox derived ids through the alias KV record, so callers
+   * can read the detailed `delivery`/`lastError` fields instead of only the generic `pending|sent|dropped` status.
+   */
+  replyReceipt(id: string): Receipt | undefined {
+    const direct = this.receipts.get(id)
     if (direct) return direct
     const alias = this.get<string>(record('bili:out:alias:' + id))
-    return alias ? this.receipts.get(alias)?.status : undefined
+    return alias ? this.receipts.get(alias) : undefined
   }
   /** Outbox message receipts for channel delivery; only `Outbox` writes to `receipts`. */
   readonly receipts = {

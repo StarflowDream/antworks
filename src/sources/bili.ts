@@ -27,7 +27,7 @@ import { z } from 'zod'
 import { key, type OutboundMessage, type Trigger } from '../core/index.ts'
 import { record } from '../kv.ts'
 import {
-  BiliOutboundError, biliFetchCommentsPage, biliFetchSessionMsgs, biliGetSessions, biliProbe, isBiliRisk,
+  BiliOutboundError, biliFetchCommentsPageAt, biliFetchSessionMsgsPage, biliGetSessions, biliProbe, isBiliRisk,
   loadCredential, resolveCredentialFile, type BiliCredential, type BiliDmMessage, type BiliFetchedComment,
 } from './bili-api.ts'
 import { BILI_COOLDOWN_BASE_SECONDS, clearBiliCooldown, cooldownState, tripBiliCooldown, type BiliKv } from './bili-control.ts'
@@ -173,8 +173,15 @@ const SEEN = (eventId: string) => `bili:seen:${eventId}`
 const POLLED_AT = (channel: 'comment' | 'dm') => `bili:polledAt:${channel}`
 const SEEDED = (channel: 'comment' | 'dm') => `bili:seeded:${channel}`
 const CURSOR_DM = (uid: string) => `bili:cursor:dm:${uid}`
+const CURSOR_COMMENT = (bv: string) => `bili:cursor:comment:${bv}`
 const INBOX = (uid: string, msgKey: string) => `bili:inbox:${uid}:${msgKey}`
 const NOTICE = (uid: string, msgKey: string) => `bili:notice:${uid}:${msgKey}`
+
+/** Safety bound for one catch-up poll; hitting it before the old cursor is a reported gap, never a silent cursor advance. */
+const MAX_DM_PAGES = 25
+const MAX_COMMENT_PAGES = 10
+
+type CommentCursor = { ctime: number; rpid: number }
 
 type StateLike = BiliKv & { keys?(prefix: string): string[] }
 
@@ -208,6 +215,78 @@ function anySeen(state: StateLike, eventId: string, legacyKey: string): boolean 
   return false
 }
 
+function compareCommentCursor(row: { ctime?: number; rpid?: number }, cursor: CommentCursor): number {
+  return (Number(row.ctime) || 0) - cursor.ctime || (Number(row.rpid) || 0) - cursor.rpid
+}
+
+function maxCommentCursor(rows: BiliFetchedComment[], current?: CommentCursor): CommentCursor | undefined {
+  let best = current
+  for (const row of rows) {
+    const next = { ctime: Number(row.ctime) || 0, rpid: Number(row.rpid) || 0 }
+    if (!best || next.ctime > best.ctime || (next.ctime === best.ctime && next.rpid > best.rpid)) best = next
+  }
+  return best
+}
+
+type CommentCollection = { rows: BiliFetchedComment[]; complete: boolean; cursor?: CommentCursor; reason?: string }
+
+/**
+ * Fetch comment pages newest-first until the page reaches the old cursor (`<= cursor`), the API is exhausted,
+ * or a safety page cap is hit. The cap means a gap exists and the caller must keep the old cursor and report it.
+ */
+async function collectCommentRows(
+  cred: BiliCredential, video: { bv: string; oid: number }, config: BiliConfig,
+  fetchImpl: typeof fetch, timeoutMs: number, stored: CommentCursor | undefined, seedOnly: boolean,
+): Promise<CommentCollection> {
+  let size = Math.max(1, Math.min(20, Math.trunc(Number(config.pageSize) || 10)))
+  let page = await biliFetchCommentsPageAt(cred, video, 1, size, fetchImpl, timeoutMs)
+  const rows = [...page.rows]
+  if (seedOnly) {
+    const cursor = maxCommentCursor(rows)
+    return { rows, complete: true, ...(cursor ? { cursor } : {}) }
+  }
+  let pageNo = 1
+  const done = (): CommentCollection => {
+    const cursor = maxCommentCursor(rows, stored)
+    return { rows, complete: true, ...(cursor ? { cursor } : {}) }
+  }
+  for (;;) {
+    // Assuming the API lists newest pages first, a row at/below the old cursor means the covered range is complete.
+    if (stored && page.rows.some(row => compareCommentCursor(row, stored) <= 0)) return done()
+    // A short page is exhausted; a page larger than requested means the server ignored ps and returned a superset.
+    if (page.rows.length === 0 || page.rows.length < size || page.rows.length > size) return done()
+    if (page.total !== undefined && page.total > 0 && rows.length >= page.total) return done()
+    if (pageNo >= MAX_COMMENT_PAGES) return { rows, complete: false, reason: `page cap ${MAX_COMMENT_PAGES} reached before old cursor` }
+    pageNo += 1
+    page = await biliFetchCommentsPageAt(cred, video, pageNo, size, fetchImpl, timeoutMs)
+    const known = new Set(rows.map(row => row.rpid))
+    let added = 0
+    for (const row of page.rows) {
+      if (known.has(row.rpid)) continue
+      known.add(row.rpid)
+      rows.push(row)
+      added += 1
+    }
+    if (added === 0) {
+      // Some servers ignore pn but honour a larger ps (max 20): retry once from page 1 with a larger window.
+      // Only trust the retry if it actually returned more rows than the repeated page; otherwise it is a real gap.
+      if (size < 20) {
+        const larger = Math.min(20, size * 2)
+        const retried = await biliFetchCommentsPageAt(cred, video, 1, larger, fetchImpl, timeoutMs)
+        if (retried.rows.length > rows.length) {
+          rows.length = 0
+          rows.push(...retried.rows)
+          page = retried
+          pageNo = 1
+          size = larger
+          continue
+        }
+      }
+      return { rows, complete: false, reason: 'pagination repeated a page without older rows before old cursor' }
+    }
+  }
+}
+
 async function pollComments(ctx: BiliPollContext, config: BiliConfig, cred: BiliCredential, fetchImpl: typeof fetch, timeoutMs: number, now: number): Promise<Extract<BiliChannelPollResult, { channel: 'comment' }>> {
   const state = getState(ctx)
   importLegacySeen(state, 'comment')
@@ -217,13 +296,26 @@ async function pollComments(ctx: BiliPollContext, config: BiliConfig, cred: Bili
   // (observed 2026-12-20: 4 old owner DMs from 12-18 13:58–14:06 were auto-replied after the v1.5 switch).
   const seeded = state.get(SEEDED('comment')) === undefined
   const videos = recentBiliVideos(config.videos, resolveVideosFile(config.videosFile))
-  const rows: BiliFetchedComment[] = []
+  const candidates: BiliFetchedComment[] = []
+  const cursors: Array<{ key: string; value: CommentCursor }> = []
+  const gaps: string[] = []
+  let fetched = 0
   for (const video of videos) {
-    rows.push(...await biliFetchCommentsPage(cred, video, config.pageSize, fetchImpl, timeoutMs))
+    const key = CURSOR_COMMENT(video.bv)
+    const stored = state.get(key) as CommentCursor | undefined
+    const collected = await collectCommentRows(cred, video, config, fetchImpl, timeoutMs, stored, seeded)
+    fetched += collected.rows.length
+    if (!collected.complete) { gaps.push(`${video.bv} (${collected.reason ?? 'incomplete'})`); continue }
+    // During catch-up only comments newer than the stored high-water mark are candidates; older comments below
+    // it were either seeded already or belong to the legacy backlog and must not replay.
+    const newer = seeded || !stored ? collected.rows : collected.rows.filter(row => compareCommentCursor(row, stored) > 0)
+    candidates.push(...newer)
+    if (collected.cursor) cursors.push({ key, value: collected.cursor })
   }
+  if (gaps.length) throw new Error(`Bilibili comment ingress gap (B站评论翻页缺口): ${gaps.join('; ')}; cursors kept`)
   const myUid = String(cred.dedeuserid ?? '')
   // Fresh = unseen, valid, non-self, non-sole-@ rows. Old rows still get marked seen during seeding.
-  const valid = rows.filter(row => row && row.bv && row.rpid && String(row.text ?? '').trim()
+  const valid = candidates.filter(row => row && row.bv && row.rpid && String(row.text ?? '').trim()
     && !row.soleMention && !(row.mid && row.mid === myUid))
   valid.sort((a, b) => Number(a.ctime || 0) - Number(b.ctime || 0))
   let fresh = 0
@@ -239,9 +331,10 @@ async function pollComments(ctx: BiliPollContext, config: BiliConfig, cred: Bili
     state.set(SEEN(eventId), 1)
     emitted += 1
   }
+  for (const cursor of cursors) state.set(cursor.key, cursor.value)
   state.set(SEEDED('comment'), 1)
   state.set(POLLED_AT('comment'), now)
-  return { channel: 'comment', fetched: rows.length, fresh, emitted, seeded }
+  return { channel: 'comment', fetched, fresh, emitted, seeded }
 }
 
 type DmHandleResult = { trigger: boolean; notice: boolean; autoReply: boolean }
@@ -318,6 +411,85 @@ async function handleDmEvent(ctx: BiliPollContext, config: BiliConfig, uid: stri
   return result
 }
 
+const dmRowOrder = (a: BiliDmMessage, b: BiliDmMessage): number =>
+  a.ts - b.ts || (a.seqno ?? 0) - (b.seqno ?? 0) || a.key.localeCompare(b.key)
+
+type DmCollection = { rows: BiliDmMessage[]; complete: boolean; reason?: string }
+
+/**
+ * Fetch DM pages newest-first until the page's oldest row is older than the previous cursor, the API is
+ * exhausted, or a safety limit / pagination anomaly is reached. The last case is a gap: the caller must keep
+ * the old cursor and report it rather than pretending the range was processed.
+ */
+async function collectDmRows(
+  cred: BiliCredential, uid: string, config: BiliConfig, fetchImpl: typeof fetch, timeoutMs: number,
+  boundary: number | undefined, seedOnly: boolean,
+): Promise<DmCollection> {
+  const maxPageSize = 50
+  let size = Math.max(1, Math.min(maxPageSize, Math.trunc(Number(config.dmSize) || 10)))
+  const collected = new Map<string, BiliDmMessage>()
+  const add = (rows: BiliDmMessage[]): number => {
+    let added = 0
+    for (const row of rows) {
+      if (!row.key || collected.has(row.key)) continue
+      collected.set(row.key, row)
+      added += 1
+    }
+    return added
+  }
+  const finish = (): DmCollection => ({ rows: [...collected.values()].sort(dmRowOrder), complete: true })
+  const gap = (reason: string): DmCollection => ({ rows: [...collected.values()].sort(dmRowOrder), complete: false, reason })
+
+  let page = await biliFetchSessionMsgsPage(cred, uid, { size }, fetchImpl, timeoutMs)
+  add(page.messages)
+  // First successful poll only seeds the newest page; its cursor is session.lastTs so older history never replays.
+  if (seedOnly) return finish()
+  let pages = 1
+  let lastRequestEnd: number | undefined
+  let lastMin: number | undefined
+  for (;;) {
+    const rows = page.messages // ascending (oldest first)
+    const oldest = rows[0]
+    if (boundary !== undefined && oldest && oldest.ts < boundary) return finish()
+    // More rows than requested means the server ignored size and returned the whole window; treat it as complete.
+    if (page.count > size) return finish()
+    if (page.hasMore === false) return finish()
+    if (page.count === 0) {
+      if (page.hasMore === true && boundary !== undefined) return gap('API claimed more but returned an empty page before old cursor')
+      return finish()
+    }
+    const short = page.count < size
+    if (short && page.hasMore !== true) return finish()
+    const pageMin = page.minSeqno ?? oldest?.seqno
+    const seqnoPaging = typeof pageMin === 'number' && pageMin > 0
+    let nextEnd = lastRequestEnd
+    let nextSize = size
+    if (seqnoPaging) {
+      // The server ignored end_seqno (same/younger min seqno) or paging cannot advance: do not claim coverage.
+      if (lastRequestEnd !== undefined && pageMin >= lastRequestEnd) return gap('seqno paging made no progress')
+      if (lastMin !== undefined && pageMin >= lastMin) return gap('seqno paging did not move older')
+      nextEnd = pageMin
+    } else {
+      // No seqno cursor: grow the single window (up to the API's 50-row page limit) instead of silently dropping older rows.
+      if (size >= maxPageSize) return gap('page full and no seqno cursor to page older')
+      nextSize = Math.min(maxPageSize, size * 2)
+    }
+    if (short && page.hasMore === true && !seqnoPaging && nextSize === size) return gap('API claimed more on a short page without a seqno cursor')
+    if (pages >= MAX_DM_PAGES) return gap(`page cap ${MAX_DM_PAGES} reached before old cursor`)
+    lastMin = seqnoPaging ? pageMin : lastMin
+    lastRequestEnd = seqnoPaging ? nextEnd : lastRequestEnd
+    size = nextSize
+    page = await biliFetchSessionMsgsPage(cred, uid, { size, ...(seqnoPaging && nextEnd !== undefined ? { endSeqno: nextEnd } : {}) }, fetchImpl, timeoutMs)
+    pages += 1
+    const added = add(page.messages)
+    if (added === 0 && page.count > 0) {
+      const oldestNext = page.messages[0]
+      const boundaryHit = boundary !== undefined && !!oldestNext && oldestNext.ts < boundary
+      if (!boundaryHit) return gap('pagination repeated rows without older messages before old cursor')
+    }
+  }
+}
+
 async function pollDm(ctx: BiliPollContext, config: BiliConfig, cred: BiliCredential, fetchImpl: typeof fetch, timeoutMs: number, now: number): Promise<Extract<BiliChannelPollResult, { channel: 'dm' }>> {
   const state = getState(ctx)
   importLegacySeen(state, 'dm')
@@ -330,6 +502,7 @@ async function pollDm(ctx: BiliPollContext, config: BiliConfig, cred: BiliCreden
   let emitted = 0
   let autoReplies = 0
   let notices = 0
+  const gaps: string[] = []
   for (const session of sessions) {
     const uid = session.uid
     const policy = routeBiliDm(uid, config)
@@ -337,14 +510,16 @@ async function pollDm(ctx: BiliPollContext, config: BiliConfig, cred: BiliCreden
     const previous = state.get(cursorKey) ?? state.get(`bili-dm:lastTs:${uid}`)
     const previousTs = previous === undefined ? undefined : Number(previous)
     const changed = previousTs === undefined ? (session.lastTs > 0 || session.unread > 0) : previousTs !== session.lastTs
-    const trusted = policy.sender !== 'other'
-    // Others are only fetched when they actually have unread messages (or during the first seed);
-    // trusted senders are also fetched when lastTs changes (e.g. read state moved without unread).
-    if (!seeded && !(session.unread > 0 || (trusted && changed))) continue
-    const rows = await biliFetchSessionMsgs(cred, uid, config.dmSize, fetchImpl, timeoutMs)
+    // `changed` applies to every sender: a message read before the poll (unread=0) must still be fetched.
+    if (!seeded && !(session.unread > 0 || changed)) continue
+    const collected = await collectDmRows(cred, uid, config, fetchImpl, timeoutMs, seeded ? undefined : previousTs, seeded)
+    if (!collected.complete) { gaps.push(`uid ${uid} (${collected.reason ?? 'incomplete'})`); continue }
+    const rows = collected.rows
     fetched += rows.length
     for (const row of rows) {
       if (!row || row.fromMe || !row.key) continue
+      // Rows older than the previous cursor belong to history before the covered range; never replay them.
+      if (!seeded && previousTs !== undefined && row.ts > 0 && row.ts < previousTs) continue
       const eventId = biliDmEventId(uid, row.key)
       if (anySeen(state, eventId, `bili-dm:seen:${uid}:${row.key}`)) continue
       fresh += 1
@@ -355,8 +530,15 @@ async function pollDm(ctx: BiliPollContext, config: BiliConfig, cred: BiliCreden
       if (handled.autoReply) autoReplies += 1
       if (handled.notice) notices += 1
     }
-    state.set(cursorKey, session.lastTs)
+    // Advance the cursor only after the whole fetched range was processed successfully.
+    if (seeded) state.set(cursorKey, session.lastTs)
+    else {
+      let cursorTs = session.lastTs
+      for (const row of rows) if ((Number(row.ts) || 0) > cursorTs) cursorTs = Number(row.ts)
+      state.set(cursorKey, cursorTs)
+    }
   }
+  if (gaps.length) throw new Error(`Bilibili DM ingress gap (B站私信翻页缺口): ${gaps.join('; ')}; cursors kept`)
   state.set(SEEDED('dm'), 1)
   state.set(POLLED_AT('dm'), now)
   return { channel: 'dm', sessions: sessions.length, fetched, fresh, emitted, autoReplies, notices, seeded }
